@@ -24,7 +24,7 @@ Hackathon/
 │   └── benchmark.py               # Đo hàng loạt, hỗ trợ chia shard 4 máy (--shard k/4) và xuất CSV
 ├── tasks/
 │   ├── plan.md                    # Kiến trúc kỹ thuật tổng thể
-│   └── todo.md                    # Lộ trình 20 task và kết quả nghiệm thu V1 -> V2
+│   └── todo.md                    # Lộ trình 24 task và kết quả nghiệm thu V1 -> V5
 └── fabric-nest/                   # Mã nguồn Rust chính
     ├── Cargo.toml
     ├── .cargo/config.toml         # Bật -C target-cpu=native
@@ -45,10 +45,11 @@ Hackathon/
         └── solver/
             ├── mod.rs             # Cắt nhanh n=0, lõi va chạm 4 cấp Fail-Fast, điều phối 2 tầng
             ├── pair.rs            # Góc xoay theo cạnh bao lồi/đường chéo & cặp tự ăn khớp 180°
-            ├── tiling.rs          # Tầng 1A: Periodic Interlocking Strip Tiling (khối k = 4..1 bộ)
+            ├── tiling.rs          # Tầng 1A: Periodic Interlocking Strip Tiling (khối k = 6..1 bộ)
             ├── constructive.rs    # Tầng 1B: Global Multi-Set Constructive (bitset [u64; 4] + trượt 3 trục)
+            ├── lattice.rs         # Tầng 1C: Lattice Band Nesting (dải mạng tinh thể kép 180° theo loại mảnh)
             ├── loss.rs            # Hàm phạt trơn không phẳng gradient + trọng số GLS thưa
-            └── sparrow.rs         # Tầng 2: Left-Gravity, Smart Insertion, 2-Phase Coord Descent, Portfolio
+            └── sparrow.rs         # Tầng 2: Left-Gravity, Smart Insertion, LatticeSeed, 2-Phase Coord Descent, Portfolio
 ```
 
 ---
@@ -116,11 +117,11 @@ cargo --version
 ```powershell
 cd fabric-nest
 
-# Chạy toàn bộ 22 unit test ở chế độ tối ưu release
-cargo test --release
+# Chạy toàn bộ 34 unit test ở chế độ tối ưu release
+cargo test --release --offline
 
 # Biên dịch file thực thi tại fabric-nest\target\release\fabric-nest.exe
-cargo build --release
+cargo build --release --offline
 ```
 
 > Quan trọng: Do `fabric-nest/.cargo/config.toml` bật `-C target-cpu=native`, **máy nào tự chạy `cargo build --release` trên máy đó** (không copy file `.exe` build trên máy AMD Ryzen sang máy Intel i7 để tránh lệch tập lệnh CPU).
@@ -140,6 +141,14 @@ cargo build --release
 # 3. Chế độ chỉ kiểm tra tính hợp lệ và tính WA (--verify-only) cho 1 file hoặc cả thư mục
 .\fabric-nest\target\release\fabric-nest.exe --verify-only train\set_000000.json out\set_000000.json
 .\fabric-nest\target\release\fabric-nest.exe --verify-only --dir train out_all
+
+# 4. Chạy danh sách các set chỉ định trên PowerShell (ví dụ set 0, 12, 48, 52)
+mkdir -Force out_custom
+@(0, 12, 48, 52) | ForEach-Object {
+    $name = ("set_{0:D6}.json" -f $_)
+    .\fabric-nest\target\release\fabric-nest.exe "train\$name" "out_custom\$name" --time-limit 30 --seed 42
+    .\fabric-nest\target\release\fabric-nest.exe --verify-only "train\$name" "out_custom\$name"
+}
 ```
 
 ### 2.4 Công cụ Python hỗ trợ phát triển (SVG & Benchmark 4 máy)
@@ -163,7 +172,7 @@ python tools\benchmark.py --input-dir train --out-dir out_shard1 --shard 1/4 --t
 
 ---
 
-## Kiến trúc thuật toán và kết quả thực nghiệm V1 -> V2
+## Kiến trúc thuật toán và kết quả thực nghiệm V1 -> V5
 
 ### Các thành phần cốt lõi
 1. **Cận trên toán học an toàn cho đa giác lõm ($n_{\max}^{\text{strict}}$):** 71,9% mảnh rập trong `train/` là đa giác lõm với cạnh cong ngắn tới `0.056 mm`. Thay vì dùng công thức Steiner toàn chu vi (dễ tính thừa diện tích ở khe lõm gây cắt mất nghiệm hợp lệ), `offset.rs` tính cận dưới diện tích mở rộng Minkowski bán kính $r = (1 - \varepsilon)/2 = 0{,}4999995\text{ mm}$ qua các cạnh thuộc bao lồi $\text{Conv}(P)$, đảm bảo dừng ngay khi chạm tối ưu lý thuyết mà không bao giờ cắt nhầm nghiệm.
@@ -173,8 +182,8 @@ python tools\benchmark.py --input-dir train --out-dir out_shard1 --shard 1/4 --t
    - Cấp 3: Đa giác bao ngoài rút gọn $\le 24$ đỉnh (biên an toàn $\ge 0{,}5005\text{ mm}$) cho mảnh $> 28$ đỉnh.
    - Cấp 4: Đo khoảng cách Euclid `f64` chính xác có cắt tỉa theo 8 khúc cạnh liên tiếp (`[Aabb; 8]`), loại bỏ ~95% cặp đoạn thẳng thừa trên rập 50–96 đỉnh.
 3. **Solver lai 2 tầng đa luồng không khóa:**
-   - **Tầng 1 (0,5–4 giây):** chạy song song `Periodic Interlocking Strip Tiling` (thử khối $k = 4, 3, 2, 1$ bộ và tìm kiếm nhị phân bước lặp lồng nhau $\Delta x$) cùng `Global Multi-Set Constructive` (quét lưới bitset `[u64; 4]` độ mịn `6 mm`, bắt tiếp xúc sát mép dọc `Flush-Y`, ghép cặp tự ăn khớp `180°` và trượt trọng lực 3 trục `-x -> ±y -> -x`).
-   - **Tầng 2 (tới mốc dừng mềm 105 giây):** hàm phạt trơn kết hợp độ sâu Poles và SAT tam giác tại chỗ khi `d == 0` (tránh mất hướng đẩy ở mũi nhọn ngoài Poles) + trọng số động GLS thưa nằm gọn trong L1 cache. Trước mỗi mức $n$, bố cục $n-1$ được trượt dồn trái hợp lệ (`Left-Gravity Compaction`), bộ mới được chèn vào khe ít chồng lấn nhất (`Least-Loss Smart Insertion`), sau đó toàn bộ worker chạy bất đồng bộ không khóa qua `Global Jump` kẹp chuẩn theo AABB xoay và `2-Phase Coordinate Descent` xuống độ mịn `0.04 mm, 0.018°`.
+   - **Tầng 1 (0,5–4 giây):** chạy song song `Periodic Interlocking Strip Tiling` (Tầng 1A, khối $k = 6..1$ bộ) cùng `Lattice Band Nesting` (Tầng 1C, gom cùng loại mảnh vào dải mạng tinh thể kép xoay `180°` kèm mặt nạ vị trí và nhét mảnh kệ đỉnh), kết hợp `Global Multi-Set Constructive` (Tầng 1B, quét lưới bitset `[u64; 4]` độ mịn `6 mm`, bắt tiếp xúc `Flush-Y` và trượt trọng lực 3 trục).
+   - **Tầng 2 (tới mốc dừng mềm 105 giây):** hàm phạt trơn kết hợp độ sâu Poles và SAT tam giác tại chỗ khi `d == 0` + trọng số động GLS thưa. Trước mỗi mức $n$, bố cục $n-1$ được trượt dồn trái vi xoay (`Left-Gravity Compaction`), các worker bất đồng bộ chạy song song qua `SmartInSheet`, `StripShrink`, `LatticeSeed` (khởi tạo dải mạng tinh thể mở rộng `0.0` chồng lấn để ép về `6000 mm`), `PeriodicBlock`, `Compress` và `2-Phase Coordinate Descent` + Simplex xuống độ mịn `0.04 mm, 0.018°`.
 
 ### Kết quả đo đối chứng trên máy Ryzen 5 (12 luồng)
 
@@ -197,24 +206,29 @@ Các nâng cấp chính:
 - Tầng 1 ([tiling.rs](fabric-nest/src/solver/tiling.rs), [constructive.rs](fabric-nest/src/solver/constructive.rs), [pair.rs](fabric-nest/src/solver/pair.rs), [offset.rs](fabric-nest/src/geom/offset.rs)): sửa lỗi hụt 1 ULP dấu phẩy động ở biên xuất phát `x0 = 0`, sửa bước nhảy né vật cản sang `max`, tìm kiếm cục bộ tối ưu bước lặp `pitch` với ngân sách chia đều theo từng khối `k`, ghép mảnh nhỏ vào hốc lõm `Conv(A) \ A`, xếp hạng ứng viên theo `(n, -used_max_x)` và tinh chỉnh golden-section cho góc đường chéo hẹp `< 0.25°`.
 - Tầng 2 ([loss.rs](fabric-nest/src/solver/loss.rs), [sparrow.rs](fabric-nest/src/solver/sparrow.rs)): bổ sung cắt nhánh sớm `eval_piece_at_bounded` / `eval_piece_raw_bounded`, SAT tam giác chính xác đối xứng theo vùng giao AABB (bỏ `step_by`), gỡ toàn bộ placeholder chưa đặt khỏi `SpatialIndex` trước khi chèn bộ mới hoặc `ruin_and_recreate_hotspot`, thêm lượt dồn trái vi xoay, trượt tiếp tuyến theo cạnh bao lồi, lật `180°` khi hoán đổi mảnh, dừng sớm thích ứng có bảo vệ worker `StripShrink`, và kiểm tra `deadline` cứng dưới 120 giây bên trong mọi vòng lặp nặng.
 
-| Bộ đo | V2 | V3 | V4 |
-| :--- | :--- | :--- | :--- |
-| 52 `stress_tests/`, `--time-limit 2.5` | 52/52 hợp lệ, `total_n = 1.376` (`1.380`) | 52/52 hợp lệ, `total_n = 1.388` | 52/52 hợp lệ, `total_n = 1.453` (`total_WA = 148,34M mm²`) |
-| 8 file `ab_in/` (`train/`), `--time-limit 30` | 8/8 hợp lệ, `total_n = 135..136` (`~30,0s/file`) | 8/8 hợp lệ, `total_n = 141` (`~30,0s/file`) | 8/8 hợp lệ, `total_n = 145` (`avg_util = 71,03%`, `avg_time = 23,60s/file`) |
+### Bản V5: Đột phá xếp dải mạng tinh thể theo loại mảnh (`Lattice Band Nesting`)
 
-Chi tiết 8 file `ab_in/` ở bản V4 (`--time-limit 30`, `--seed 42`): `set_000000` đạt 26 (`72,49%`), `set_000004` đạt 12 (`69,25%`, `21,70s`), `set_000012` đạt 20 (`68,70%`), `set_000020` đạt 31 (`72,95%`), `set_000028` đạt 17 (`74,20%`, `23,99s`), `set_000036` đạt 20 (`69,22%`, `22,81s`), `set_000048` đạt 7 (`68,57%`, `14,07s`), `set_000052` đạt 12 (`72,86%`, `16,09s`). Không có file nào giảm so với V2 và V3.
+Thay vì ép các mảnh khác hình dạng trong cùng một bộ nằm cạnh nhau, V5 tận dụng đúng quy định của đề (`set_id` là nhãn bộ, không bắt buộc gần nhau về vị trí) để gom toàn bộ bản sao của cùng loại mảnh thành dải mạng tinh thể kép xoay `180°` (phép xoay cứng, không lật), rồi gán `set_id` đủ bộ ở bước xuất kết quả:
+- [lattice.rs](fabric-nest/src/solver/lattice.rs): tìm top-6 ô cơ sở `LatticeCell` cho từng loại mảnh chính (kết hợp cụm gạch biên phẳng và cụm lồng thung lũng `[p0 - ux0, p0, p0 + ux0]`, chứng minh khoảng cách `>= 1,001 mm` bằng cửa sổ Cramer), đổ mảnh theo mặt nạ vị trí tự lấp kệ đỉnh của dải trước, tách trượt dồn trái giữa phần kệ đỉnh và thân dải chính, bổ sung biến thể thả mảnh lớn `quantity = 1` vào kệ đỉnh và nhét mảnh phụ theo con trỏ `x` đơn điệu.
+- [mod.rs](fabric-nest/src/solver/mod.rs) và [sparrow.rs](fabric-nest/src/solver/sparrow.rs): chạy Stage 1C song song với Stage 1A qua `rayon::join` (tìm `n` bằng nội suy dây cung) và bổ sung `WorkerKind::LatticeSeed` khởi tạo bố cục dải mở rộng `0.0` chồng lấn trên `[0, 1.20 * L]` cho cơ chế `StripShrink` của Tầng 2.
 
-Bật `FABRIC_NEST_TRACE=1` để in ra stderr số bộ và `used_max_x` sau Stage 1, thời gian giải từng mức `n`, số lần đánh giá/giây và chiều dài bố cục trước/sau khi nén.
+| Bộ đo | V2 | V3 | V4 | V5 (Lattice Band) |
+| :--- | :--- | :--- | :--- | :--- |
+| 52 `stress_tests/`, `--time-limit 2.5` | 52/52 hợp lệ, `total_n = 1.376` (`1.380`) | 52/52 hợp lệ, `total_n = 1.388` | 52/52 hợp lệ, `total_n = 1.453` (`total_WA = 148,34M mm²`) | 52/52 hợp lệ, `total_n = 1.645` (`total_WA = 115,31M mm²`) |
+| 8 file `ab_in/` (`train/`), `--time-limit 30` | 8/8 hợp lệ, `total_n = 135..136` | 8/8 hợp lệ, `total_n = 141` | 8/8 hợp lệ, `total_n = 145` (`avg_util = 71,03%`) | 8/8 hợp lệ, `total_n = 165` (`avg_util = 80,10%`, `total_WA = 14,33M mm²`) |
+
+Chi tiết 8 file `ab_in/` ở bản V5 (`--time-limit 30`, `--seed 42`): `set_000000` đạt `32` (`89,22%`), `set_000004` đạt `14` (`80,79%`), `set_000012` đạt `23` (`79,01%`), `set_000020` đạt `34` (`80,01%`), `set_000028` đạt `18` (`78,57%`), `set_000036` đạt `23` (`79,60%`), `set_000048` đạt `7` (`68,57%`), `set_000052` đạt `14` (`85,00%`). Tăng 20 bộ và giảm `31,3%` tổng diện tích vải thừa so với V4 (0 file giảm).
+
+Bật `FABRIC_NEST_TRACE=1` để in ra stderr số bộ và `used_max_x` của Stage 1C / Stage 1, thời gian giải từng mức `n`, số lần đánh giá/giây và chiều dài bố cục trước/sau khi nén.
 
 ---
 
 ## Hướng phát triển tiếp theo của dự án
 
-### 1. Hoàn thiện trước giờ thi Vòng loại (Hướng tới mốc 74%–80%+ trên máy chủ đạo i7-13650HX)
-- **Đo thực tế ở mốc `--time-limit 105` trên máy Intel Core i7-13650HX (20 luồng):** chạy thử nghiệm `--threads 16`, `18`, `20` để chọn cấu hình không bị hạ xung nhiệt khi tải liên tục, đồng thời đối chiếu chéo 10+ bộ kết quả lên cổng checker trực tuyến `https://it-hackathon-2026.vercel.app/`.
-- **Trượt tiếp xúc dọc biên (Boundary-Following / NFP Local Slide) ở Tầng 2:** khi một mảnh đã sát biên mảnh khác (`0 < d < 3 mm`), bổ sung bước trượt tiếp tuyến dọc theo vector cạnh gần nhất giúp mảnh tự lách qua eo hẹp nhanh hơn Coordinate Descent theo trục tọa độ.
-- **Tìm kiếm lân cận lớn theo cụm (Cluster Ruin-and-Recreate / LNS):** gom 1 vùng chữ nhật `800 × 750 mm` có mật độ vải thấp nhất, tháo toàn bộ mảnh trong vùng và xếp lại bằng bộ Constructive cục bộ kết hợp xoay tinh để giải phóng khoảng trống cho các bộ có nhiều tấm thân lớn (như `set_000048`, `set_000040`).
-- **Ghép cặp khác loại (Heterogeneous Pair Discovery):** mở rộng `pair.rs` từ cặp cùng loại xoay `180°` sang ghép sẵn 1 mảnh quần cong lõm với 1 mảnh đáp túi vừa khít hõm lõm thành "siêu mảnh" ở Tầng 1.
+### 1. Hoàn thiện trước giờ thi Vòng loại
+- Đo thực tế ở mốc `--time-limit 105` trên máy Intel Core i7-13650HX (20 luồng): thử nghiệm `--threads 16`, `18`, `20` để tránh hạ xung nhiệt khi chạy liên tục và đối chiếu chéo kết quả lên cổng checker trực tuyến `https://it-hackathon-2026.vercel.app/`.
+- Dải hỗn hợp cho các bộ có nhiều tấm thân rất lớn (như `set_000048`): cho phép hai loại mảnh lớn có chiều cao ô gần tương đương xen kẽ trong cùng một dải thay vì tách dải riêng, giảm hao hụt đường nối dọc `1500 mm`.
+- Tối ưu ô tuần hoàn đa loại trên hình xuyến (2D torus lattice): gom 1 bộ đầy đủ vào một ô tuần hoàn rồi lặp theo hai trục cho các bộ rập có số bộ lớn.
 
 ### 2. Sẵn sàng mở rộng nhanh cho Vòng Chung kết
 Mã nguồn đã tách sẵn hợp đồng `Constraints` trong [model.rs](file:///e:/Hackathon/fabric-nest/src/model.rs) và hướng dẫn chi tiết từng bước sửa trong 10–20 phút tại [ARCHITECTURE.md](file:///e:/Hackathon/fabric-nest/ARCHITECTURE.md) cho các kịch bản phổ biến ở Vòng Chung kết:

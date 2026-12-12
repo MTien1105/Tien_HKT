@@ -547,3 +547,103 @@ Xem tài liệu kiến trúc tổng thể tại [tasks/plan.md](file:///e:/Hacka
 - [x] Đã có bảng đối chứng định lượng Before vs After trên 17 file `train/` chứng minh mức tăng tổng `n` (`207 -> 226`) và giảm tổng `WA` (`-9,55 triệu mm²`).
 - [x] 52/52 `stress_tests/` hợp lệ 100% (`total_n: 1270 -> 1380`), 0 cảnh báo biên dịch.
 - [x] Sẵn sàng cho cả 4 máy chạy full 1.000 file `train/` ở Task 13 (hỗ trợ cả Native Windows lẫn Docker).
+
+---
+
+## Giai đoạn 7: Đột phá V5 - Lattice Band Nesting (Phá mốc 80% hiệu suất vải)
+
+> **Bối cảnh thực nghiệm:** Các tầng cũ (V1–V4) đều xếp theo đơn vị từng bộ nên các mảnh khác hình dạng nằm cạnh nhau tạo khe trống lớn (V4 đạt `145` bộ, `71,03%` trên 8 file `ab_in/` ở mốc 30 giây). Đề thi không yêu cầu mảnh cùng bộ phải nằm gần nhau (`set_id` chỉ là nhãn), trong khi đo mật độ mạng tinh thể kép xoay `180°` theo từng loại mảnh đạt `88%–93%`.
+
+### Task 21: Lõi tính ô cơ sở `LatticeCell` kép 180° và chứng minh khoảng cách Cramer
+
+**Mô tả:** Tạo mô-đun `fabric-nest/src/solver/lattice.rs` tính tối đa 6 ô cơ sở `LatticeCell` đa dạng cho mỗi loại mảnh lớn (hình chữ nhật, đa giác lõm và hình tròn theo mạng lục giác), xét cả hai chế độ hàng ngang và cột dọc, kết hợp hai họ cụm kép xoay `180°` (gạch biên phẳng và cụm lồng thung lũng giữa `[p0 - ux0, p0, p0 + ux0]`), tinh chỉnh góc cục bộ quanh các góc tốt nhất và xác nhận chặt bằng cửa sổ lân cận Cramer với khe an toàn `>= 1,001 mm`.
+
+**Tiêu chí nghiệm thu:**
+- [x] Mảnh hình chữ nhật `100 x 50` cho mật độ ô cơ sở khớp lý thuyết `(100 * 50) / (101.001 * 51.001)` trong sai số `4e-3`.
+- [x] Đa giác chữ L lõm và hình thang cho khoảng cách chính xác `>= 1,001 mm` trên toàn cửa sổ `5 x 5` ô lân cận, cụm kép `180°` hình thang đạt mật độ `> 0,80`.
+- [x] Tuân thủ nghiêm ngặt `RotationPolicy` và không sinh phép lật gương.
+
+**Kiểm chứng:**
+- [x] Tests pass: `cargo test --release --offline solver::lattice`
+
+**Phụ thuộc:** Task 20
+
+**File liên quan:**
+- `fabric-nest/src/solver/lattice.rs`
+
+**Phạm vi ước tính:** Trung bình (1 file mới)
+
+---
+
+### Task 22: Đổ dải theo mặt nạ vị trí, tách trượt dồn trái và nhét mảnh phụ đơn điệu
+
+**Mô tả:** Xây dựng `pack_lattice_for_n` cho phép các dải loại mảnh sau tự đổ vào kệ đỉnh còn trống của dải trước thông qua mặt nạ vị trí mạng tinh thể (`collect_lattice_sites`), tách bước `slide_band_left` riêng cho phần kệ đỉnh và thân dải chính để đóng kín khe đường nối, bổ sung biến thể thả tự do các mảnh lớn có `quantity = 1` vào kệ đỉnh và tăng tốc `tuck_piece_leftmost` bằng prototype xoay dựng sẵn kèm con trỏ `x` đơn điệu. Gán `set_id = (copy_idx / quantity) + 1` đảm bảo mọi bộ đầy đủ 100%.
+
+**Tiêu chí nghiệm thu:**
+- [x] Trên `ab_in/set_000000.json`, `build_and_solve_lattice` trả về lời giải hợp lệ 100% qua `verify_solution` với `n >= 20` (thực tế đạt `n = 31` ngay tại Stage 1C).
+- [x] Mọi vòng lặp kiểm tra `deadline` và `abort_flag` đầy đủ để không vượt giới hạn thời gian.
+
+**Kiểm chứng:**
+- [x] Tests pass: `cargo test --release --offline solver::lattice::tests::solve_lattice_bands_produces_100_percent_verified_complete_sets`
+
+**Phụ thuộc:** Task 21
+
+**File liên quan:**
+- `fabric-nest/src/solver/lattice.rs`
+
+**Phạm vi ước tính:** Trung bình (1 file)
+
+---
+
+### Task 23: Nối Stage 1C song song với Stage 1A và bổ sung worker `LatticeSeed` cho Tầng 2
+
+**Mô tả:** Chạy `lattice::build_and_solve_lattice` song song với 4 stride của Stage 1A qua `rayon::join` trong `solver/mod.rs` (tận dụng các luồng CPU nhàn rỗi và dùng tìm kiếm nội suy dây cung theo `used_max_x`), truyền danh sách `lattice_cells` vào `sparrow::run_stage2_portfolio`. Thêm `WorkerKind::LatticeSeed` và `init_lattice_seed` trong `solver/sparrow.rs` để quét 12 biến thể dải mở rộng `[0, 1.20 * L]` không chồng lấn nội bộ rồi đẩy qua cơ chế thu hẹp biên của Sparrow, đồng thời tăng ngưỡng bảo vệ chống restart sớm khi `active_length <= 1.035 * L`.
+
+**Tiêu chí nghiệm thu:**
+- [x] Toàn bộ `34/34` unit test (`31` lib + `3` CLI) vượt qua với 0 cảnh báo trình biên dịch.
+- [x] Bản release biên dịch thành công ngoại tuyến (`cargo build --release --offline`).
+
+**Kiểm chứng:**
+- [x] Tests pass: `cargo test --release --offline`
+- [x] Build succeeds: `cargo build --release --offline`
+
+**Phụ thuộc:** Task 22
+
+**File liên quan:**
+- `fabric-nest/src/solver/mod.rs`
+- `fabric-nest/src/solver/sparrow.rs`
+- `fabric-nest/src/solver/lattice.rs`
+
+**Phạm vi ước tính:** Trung bình (3 file)
+
+---
+
+### Task 24: Nghiệm thu benchmark V5 trên `ab_in/` và 52 `stress_tests/`, chuẩn hóa repo public `develop`
+
+**Mô tả:** Chạy đối chứng bản V5 trên 8 file `ab_in/` (`--time-limit 30 --seed 42`) và 52 file `stress_tests/` (`--time-limit 2.5 --seed 42`), kiểm chứng 100% bằng `--verify-only`, xuất SVG trực quan cho các bộ tăng mạnh (`set_000000`, `set_000020`, `set_000052`), và chuẩn hóa lại repo public sạch trên nhánh mặc định `develop` (loại trừ hồ sơ đăng ký và các thư mục output/cache cục bộ trong `.gitignore`).
+
+**Tiêu chí nghiệm thu:**
+- [x] Trên 8 file `ab_in/` (`--time-limit 30`): hợp lệ `8/8`, tổng số bộ tăng từ `145` (V4) lên `165` bộ (+20 bộ, 0 file giảm), hiệu suất vải trung bình đạt `80,10%` (`total_WA = 14.331.856,52 mm²`, giảm `31,3%` vải thừa so với V4; `set_000000` đạt `89,22%`, `set_000052` đạt `85,00%`, `set_000004` đạt `80,79%`, `set_000020` đạt `80,01%`).
+- [x] Trên 52 `stress_tests/` (`--time-limit 2.5`): hợp lệ `52/52`, `total_n` tăng từ `1.453` (V4) lên `1.645` bộ (+192 bộ), `total_WA` giảm từ `148,34M mm²` xuống `115,31M mm²` (-22,3% vải thừa).
+- [x] Repo public `TBL251/Hackathon` hoạt động sạch trên nhánh mặc định `develop`, không chứa tệp hồ sơ đăng ký và dữ liệu cục bộ.
+
+**Kiểm chứng:**
+- [x] Automated verify: `fabric-nest.exe --verify-only --dir ab_in out_lattice` (`8/8 VALID`) và `--verify-only --dir stress_tests out_stress` (`52/52 VALID`).
+- [x] Visual check: xuất SVG cho `set_000000`, `set_000020`, `set_000052`.
+
+**Phụ thuộc:** Task 23
+
+**File liên quan:**
+- `.gitignore`
+- `README.md`
+- `tasks/plan.md`
+- `tasks/todo.md`
+
+**Phạm vi ước tính:** Nhỏ (đo kiểm chứng & cập nhật tài liệu)
+
+---
+
+## Checkpoint 8: Hoàn tất Đột phá V5 Lattice Band Nesting (Sau Task 21–24)
+- [x] Vượt mốc 80% hiệu suất trung bình trên bộ chuẩn 8 file `ab_in/` (`80,10%`, `165` bộ, `8/8` hợp lệ).
+- [x] Không hồi quy trên 52 `stress_tests/` (`1.645` bộ, `52/52` hợp lệ), `34/34` unit test xanh, 0 cảnh báo.
+- [x] Repo public `TBL251/Hackathon` sạch lịch sử và đặt `develop` làm nhánh mặc định.

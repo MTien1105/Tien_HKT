@@ -17,9 +17,9 @@ Danh sách đầu việc chi tiết kèm tiêu chí nghiệm thu nằm tại [ta
    $$n_{\max}^{\text{strict}} = \left\lfloor \frac{(L + 1)(W + 1)}{\sum_{p \in \text{set}} A_p^{(+r)}} \right\rfloor$$
    Đảm bảo dừng sớm tức thì khi đạt $n_{\max}^{\text{strict}}$ mà tuyệt đối không cắt nhầm nghiệm hợp lệ.
 4. **Lõi va chạm 4 cấp (Fail-Fast Surrogate kiểu `jagua-rs`):** `UniformGrid` cập nhật tăng dần $O(k)$ theo lân cận + lưới mật độ phân cấp tĩnh 2–3 tầng (thay Quadtree động để tránh chi phí tái cân bằng khi lấy mẫu vùng trống Global Jump) -> Hệ đường tròn nội tiếp cực đại (Medial-Axis Poles, tối ưu SIMD SoA) -> Đa giác bao ngoài rút gọn $\le 24$ đỉnh (kích hoạt cho đa giác $> 28$ đỉnh; trung vị `train/` là 36 đỉnh, tối đa 96 đỉnh) -> Hình học vector chính xác `f64` (khe an toàn $g_{\text{safe}} = 1.0005\text{ mm}$, kèm độ xuyên thấu SAT/đỉnh lọt trong khi `dist == 0` để tránh vùng gradient bằng phẳng ở mũi/góc nhọn ngoài Poles).
-5. **Solver lai 2 tầng đa luồng không khóa (16–20 worker tối ưu cho CPU hybrid 6P+8E):**
-   - Tầng 1 (0.5–4 giây): Khám phá cặp lồng ghép + chạy song song Periodic Interlocking Strip Tiling (hỗ trợ khối tuần hoàn $k \in \{1, 2, 3, 4\}$ bộ theo tỷ lệ diện tích bộ/vải) và Global Multi-Set Constructive Packing (bitset đa phân giải + dịch chốt vector chính xác).
-   - Tầng 2 (tối đa mốc mềm 105 giây): Strip-Shrink Compaction + Overlap Minimization kiểu Sparrow (Guided Local Search trọng số động $w_{ij}$ + Global Jump theo lưới mật độ + Continuous Multi-Scale Coordinate Descent trên $(x, y, \theta)$ với cập nhật `total_loss` tăng dần $O(k)$). Các worker chạy **bất đồng bộ không khóa** (chỉ chia sẻ `AtomicBool` và `AtomicU64`, không đặt barrier giữa các vòng để E-core không kéo chậm P-core trên i7-13650HX), chia Portfolio thích ứng: test vừa/nhỏ ($\le 400$ mảnh) dùng 40% Strip-Shrink từ $n-1$, 30% Ruin-and-Recreate mạnh, 30% From-Scratch; test nhiều mảnh ($> 400$ mảnh; `train/` trung vị 483, tối đa 1.428 mảnh) dành thêm nhánh **Periodic Block Sparrow** nén khối $k$ bộ (40–120 mảnh) để thu nhỏ bước lặp $\Delta x$, trải dọc $6000\text{ mm}$ rồi tối ưu phần đuôi và toàn tấm.
+5. Solver lai 2 tầng đa luồng không khóa (16–20 worker tối ưu cho CPU hybrid 6P+8E):
+   - Tầng 1 (0,5–4 giây): Khám phá cặp lồng ghép (`pair.rs`), chạy song song qua `rayon::join` giữa Stage 1A Periodic Interlocking Strip Tiling (khối $k \in \{1..6\}$ bộ) và Stage 1C Lattice Band Nesting (`lattice.rs`, gom cùng loại mảnh thành dải mạng tinh thể kép xoay `180°` với mặt nạ vị trí và nhét mảnh nhỏ/mảnh `quantity = 1` vào kệ đỉnh), sau đó chạy Stage 1B Global Multi-Set Constructive Packing (bitset `[u64; 4]` + trượt chốt vector chính xác). Mọi ứng viên được xếp hạng theo `(n, -used_max_x)`.
+   - Tầng 2 (tối đa mốc mềm 105 giây): Strip-Shrink Compaction + Overlap Minimization kiểu Sparrow (Guided Local Search trọng số động $w_{ij}$ + Global Jump theo lưới mật độ + Continuous Multi-Scale Coordinate Descent 2 pha và Simplex trên $(x, y, \theta)$ với cập nhật `total_loss` tăng dần $O(k)$). Các worker chạy bất đồng bộ không khóa (`AtomicBool` và `AtomicU64`), phân bổ giữa `SmartInSheet`, `StripShrink`, `LatticeSeed` (khởi tạo dải mạng tinh thể mở rộng `0.0` chồng lấn trên `[0, 1.20 * L]` để Sparrow nén về `6000 mm`), `PeriodicBlock`, `FromScratch` và `Compress`.
 6. **Chống thua tie-break tốc độ mà không hy sinh $n$:** Dừng tức thì chỉ khi chạm cận trên toán học $n_{\max}^{\text{strict}}$. Dừng sớm thích ứng (Adaptive Stagnation Stopping) theo `global_min_loss` đặt theo nguyên tắc **bảo thủ — tuyệt đối không đánh đổi $+1$ bộ lấy tốc độ**: chỉ cắt sớm khi `global_min_loss` lớn vượt ngưỡng tỷ lệ diện tích bộ và đứng yên qua nhiều lượt Ruin-and-Recreate toàn portfolio; chốt ngưỡng bằng đo đạc thực nghiệm trên 1.000 file `train/` ở Task 13.
 7. **Khả năng mở rộng Vòng Chung kết:** Tách riêng `Constraints` (khe cắt, vùng khuyết tật vải, góc xoay cho phép, quyền lật), `Shape`, `verifier` và `solver` thành thư viện `lib.rs` để bổ sung ràng buộc mới ở Vòng Chung kết mà không phải viết lại lõi.
 
@@ -31,7 +31,7 @@ e:\Hackathon\
 ├── stress_tests\                  # ~50 test ẩn tổng hợp (hình tròn, 256 đỉnh, lõm sâu, n=0/1/60+)
 ├── tasks\
 │   ├── plan.md                    # Tài liệu kiến trúc và kế hoạch tổng thể
-│   └── todo.md                    # Checklist 14 task và 5 checkpoint
+│   └── todo.md                    # Checklist 24 task và 8 checkpoint (V1 -> V5)
 ├── tools\                         # Công cụ Python (chỉ dùng lúc phát triển)
 │   ├── gen_stress_tests.py        # Sinh bộ stress_tests/
 │   ├── render_svg.py              # Vẽ SVG trực quan hóa (tự đảo trục y)
@@ -56,10 +56,11 @@ e:\Hackathon\
         └── solver\
             ├── mod.rs             # Kiểm tra khả thi n=0, điều phối lock-free AtomicBool/AtomicU64, Early Stopping bảo thủ
             ├── pair.rs            # Khám phá cặp mảnh ăn khớp (Interlocking Pairs)
-            ├── tiling.rs          # Tầng 1A: Periodic Interlocking Strip Tiling (khối k=1..4 bộ)
+            ├── tiling.rs          # Tầng 1A: Periodic Interlocking Strip Tiling (khối k=1..6 bộ)
             ├── constructive.rs    # Tầng 1B: Global Multi-Set Constructive (bitset + exact slide)
+            ├── lattice.rs         # Tầng 1C: Lattice Band Nesting (mạng tinh thể kép 180° theo loại mảnh)
             ├── loss.rs            # Hàm độ chồng lấn trơn (Poles + SAT/đỉnh ngoài Poles) + GLS w_ij tăng dần O(k)
-            └── sparrow.rs         # Tầng 2: Strip-Shrink + Periodic Block Sparrow + GLS + Coord Descent + Portfolio không khóa
+            └── sparrow.rs         # Tầng 2: Strip-Shrink + LatticeSeed + Periodic Block + Compress + Portfolio không khóa
 ```
 
 ## Đồ thị phụ thuộc
@@ -90,7 +91,11 @@ flowchart TD
     T17 --> T18
     T18 --> T19["Task 19: 2-Phase Coord Descent & Anti-Stall"]
     T19 --> T20["Task 20: Benchmark đối chứng A/B 17 file"]
-    T20 --> T13
+    T20 --> T21["Task 21: Lõi LatticeCell kép 180° & chứng minh Cramer"]
+    T21 --> T22["Task 22: Đổ dải mặt nạ vị trí & nhét mảnh kệ đỉnh"]
+    T22 --> T23["Task 23: Nối Stage 1C song song & Stage 2 LatticeSeed"]
+    T23 --> T24["Task 24: Nghiệm thu V5 (80,10% ab_in, 1645 stress)"]
+    T24 --> T13
 ```
 
 ## Tóm tắt các giai đoạn
@@ -106,6 +111,11 @@ flowchart TD
   3. Sửa lỗi kẹp biên `.min(20.0)` trong `try_global_jump` theo đúng AABB đã xoay để mảnh lớn nhảy vào vùng đuôi vải trống 400–800 mm với `boundary_loss == 0`, đồng thời lấy mẫu ngẫu nhiên đều trên toàn bộ các ô thưa.
   4. Bổ sung pha dồn trái hợp lệ (`Left-Gravity Compaction`) cho bố cục `n - 1` và chèn bộ mới theo vị trí ít chồng lấn nhất (`Least-Loss Smart Insertion`) thay vì thả ngẫu nhiên.
   5. Chuyển `coordinate_descent_piece` sang tìm kiếm 2 pha Thô–Tinh (chỉ xoay/trượt mịn `0.04 mm, 0.018°` khi `loss` nhỏ) và khóa dừng sớm khi `utilization < 0.78`, thay bằng tái khởi động cấu hình mới cho worker bị kẹt.
+- Giai đoạn 7 (Task 21–24), nâng cấp đột phá V5 Lattice Band Nesting (đưa hiệu suất trung bình `ab_in/` từ `71,03%` lên `80,10%`):
+  1. Đổi đơn vị sắp xếp từ từng bộ rời rạc sang gom toàn bộ bản sao của cùng một loại mảnh vào dải mạng tinh thể kép xoay `180°` (tuân thủ chặt quy tắc không lật của đề thi), sau đó gán `set_id` hợp lệ theo số lượng `quantity`.
+  2. Xây dựng bộ tìm ô cơ sở `LatticeCell` gồm cả cụm gạch biên phẳng lẫn cụm lồng thung lũng `[p0 - ux0, p0, p0 + ux0]`, chứng minh không va chạm bằng cửa sổ Cramer (`gap >= 1,001 mm`).
+  3. Đổ dải theo mặt nạ vị trí tự lấp khe trên kệ đỉnh của dải trước, tách trượt dồn trái giữa phần kệ đỉnh và thân dải chính, nhét mảnh nhỏ và mảnh `quantity = 1` bằng con trỏ `x` đơn điệu.
+  4. Chạy Stage 1C song song với Stage 1A qua `rayon::join` (nội suy dây cung tìm `n`), bổ sung `WorkerKind::LatticeSeed` cho Tầng 2 và nghiệm thu đạt `165` bộ (`80,10%`) trên `ab_in/` và `1.645` bộ (`52/52` hợp lệ) trên `stress_tests/`.
 
 ## Rủi ro và phương án phòng ngừa
 
