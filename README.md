@@ -1,0 +1,224 @@
+# fabric-nest — Bộ giải tối ưu sơ đồ cắt vải 2D (IT Hackathon 2026)
+
+Bộ giải bài toán lập sơ đồ cắt vải 2D (marker making / 2D irregular strip packing) viết bằng **Rust**, chạy hoàn toàn ngoại tuyến, đảm bảo hợp lệ 100% theo hình học vector chính xác `f64` và được thiết kế mô-đun để kế thừa mở rộng trực tiếp ở Vòng Chung kết.
+
+## Tóm tắt bài toán
+
+Cho tấm vải chữ nhật $L = 6000\text{ mm}$, $W = 1500\text{ mm}$ và một bộ rập gồm tối đa 30 loại mảnh (tổng tối đa 40 mảnh/bộ). Mỗi mảnh là một đa giác đơn (3–256 đỉnh, có thể lõm, ngược chiều kim đồng hồ) hoặc một hình tròn bán kính nguyên $R \ge 1\text{ mm}$.
+
+- Mục tiêu số 1: tối đa hóa số bộ hoàn chỉnh $n$, tương đương tối thiểu hóa diện tích vải thừa $WA = L \times W - n \times A_{\text{bộ}}$.
+- Mục tiêu số 2 (xét khi chênh lệch tổng $WA < 0{,}01\text{ mm}^2$): giảm thời gian chạy, giới hạn cứng dưới 120 giây/bộ.
+- Ràng buộc cứng: xoay tự do liên tục $[0, 2\pi)$ không được lật mặt, nằm trọn trong $[0, L] \times [0, W]$ (được chạm mép), khoảng cách Euclid giữa mọi cặp mảnh $\ge g = 1\text{ mm}$ (sai số kiểm tra $\varepsilon = 10^{-6}\text{ mm}$), vận hành 100% ngoại tuyến.
+
+## Cấu trúc thư mục
+
+```text
+Hackathon/
+├── Dockerfile                     # Multi-stage Docker build (Rust release + Python 3 tools)
+├── docker-compose.yml             # Chạy ngay solver hoặc benchmark offline (network_mode: none)
+├── train/                         # 1.000 bộ dữ liệu rập quần huấn luyện (set_000000..set_000999.json)
+├── stress_tests/                  # 52 bộ kiểm thử cực biên tổng hợp (tròn, 256 đỉnh, lõm sâu, n=0/1/100+)
+├── tools/
+│   ├── gen_stress_tests.py        # Sinh và tự kiểm tra hình học 52 bộ stress_tests/
+│   ├── render_svg.py              # Xuất sơ đồ cắt ra ảnh SVG (tự đảo trục y, gốc (0,0) ở dưới-trái)
+│   └── benchmark.py               # Đo hàng loạt, hỗ trợ chia shard 4 máy (--shard k/4) và xuất CSV
+├── tasks/
+│   ├── plan.md                    # Kiến trúc kỹ thuật tổng thể
+│   └── todo.md                    # Lộ trình 20 task và kết quả nghiệm thu V1 -> V2
+└── fabric-nest/                   # Mã nguồn Rust chính
+    ├── Cargo.toml
+    ├── .cargo/config.toml         # Bật -C target-cpu=native
+    ├── ARCHITECTURE.md            # Bảng điểm nối mở rộng nhanh cho Vòng Chung kết
+    └── src/
+        ├── lib.rs
+        ├── main.rs                # CLI chạy 1 file, chạy thư mục (--dir) và kiểm chứng (--verify-only)
+        ├── model.rs               # Problem, PieceSpec, Shape, Placement, Solution, Constraints
+        ├── io.rs                  # Đọc/ghi JSON bằng BufWriter (tọa độ cố định 10 chữ số thập phân)
+        ├── verifier.rs            # Exact Vector Verifier độc lập (khớp Procrustes trung bình đỉnh gốc)
+        ├── spatial.rs             # UniformGrid cập nhật tăng dần O(1) + lưới mật độ 50x50 mm
+        ├── geom/
+        │   ├── mod.rs             # Vec2, Aabb, RigidTransform, lọc đỉnh thẳng hàng nội bộ
+        │   ├── distance.rs        # Khoảng cách f64 chính xác + chuỗi cạnh chia 8 khúc [Aabb; 8]
+        │   ├── decompose.rs       # Tam giác hóa Ear Clipping + độ sâu xuyên thấu SAT
+        │   ├── offset.rs          # Cận dưới Minkowski qua bao lồi Conv(P) & bao ngoài <= 24 đỉnh
+        │   └── poles.rs           # Đường tròn nội tiếp cực đại (Medial-Axis Poles) dạng SoA
+        └── solver/
+            ├── mod.rs             # Cắt nhanh n=0, lõi va chạm 4 cấp Fail-Fast, điều phối 2 tầng
+            ├── pair.rs            # Góc xoay theo cạnh bao lồi/đường chéo & cặp tự ăn khớp 180°
+            ├── tiling.rs          # Tầng 1A: Periodic Interlocking Strip Tiling (khối k = 4..1 bộ)
+            ├── constructive.rs    # Tầng 1B: Global Multi-Set Constructive (bitset [u64; 4] + trượt 3 trục)
+            ├── loss.rs            # Hàm phạt trơn không phẳng gradient + trọng số GLS thưa
+            └── sparrow.rs         # Tầng 2: Left-Gravity, Smart Insertion, 2-Phase Coord Descent, Portfolio
+```
+
+---
+
+## Cách 1: Chạy ngay bằng Docker (clone về là chạy được trên mọi máy)
+
+Cách này không yêu cầu cài Rust, MSYS2 hay Python trên máy chủ. Container chạy ở chế độ `network_mode: "none"` (ngắt mạng hoàn toàn đúng luật thi).
+
+### 1.1 Dùng Docker Compose (gọn nhất)
+
+```bash
+# Build image tối ưu theo tập lệnh CPU của máy hiện tại
+docker compose build
+
+# Giải 1 file đầu vào -> ghi kết quả vào thư mục ./out/
+docker compose run --rm solver train/set_000000.json out/set_000000.json --time-limit 30
+
+# Kiểm chứng độc lập file kết quả
+docker compose run --rm solver --verify-only train/set_000000.json out/set_000000.json
+
+# Giải toàn bộ 1 thư mục
+docker compose run --rm solver --dir stress_tests out/stress --time-limit 10
+
+# Chạy benchmark phân tán chia 4 máy (máy 1 chạy 1/4, các máy khác đổi thành 2/4, 3/4, 4/4)
+docker compose run --rm benchmark --input-dir train --out-dir out --shard 1/4 --time-limit 30 --csv out/shard1.csv
+```
+
+### 1.2 Dùng lệnh `docker` thuần (nếu máy chưa bật plugin Compose)
+
+```powershell
+# Build image
+docker build -t fabric-nest .
+
+# Giải 1 file trên Windows PowerShell
+mkdir -Force out
+docker run --rm --network none -v "${PWD}/out:/workspace/out" fabric-nest train/set_000000.json out/set_000000.json --time-limit 30
+
+# Chạy benchmark shard 1/4 bằng Python có sẵn trong container
+docker run --rm --network none -v "${PWD}/out:/workspace/out" --entrypoint python3 fabric-nest tools/benchmark.py --input-dir train --out-dir out --shard 1/4 --time-limit 30 --csv out/shard1.csv
+```
+
+> Lưu ý khi đem Docker image sang máy khác: mặc định `Dockerfile` biên dịch với `-C target-cpu=native` để đạt tốc độ cao nhất trên máy đang build. Nếu muốn build 1 image duy nhất đem sang nhiều máy x86_64 khác nhau, build bằng:
+> `docker build --build-arg RUSTFLAGS="-C target-cpu=x86-64-v3" -t fabric-nest .`
+
+---
+
+## Cách 2: Cài đặt và chạy Native trên Windows (khuyến nghị khi thi chính thức)
+
+Đội thống nhất sử dụng toolchain **`stable-x86_64-pc-windows-gnu`** trên cả 4 máy Windows và biên dịch bản thi chính thức trực tiếp trên máy chủ đạo **Intel Core i7-13650HX (20 luồng)**.
+
+### 2.1 Cài đặt môi trường lần đầu
+
+```powershell
+winget install Rustlang.Rustup
+$env:PATH += ";$env:USERPROFILE\.cargo\bin"
+rustup default stable-x86_64-pc-windows-gnu
+rustc --version
+cargo --version
+```
+
+*(Tệp `fabric-nest.exe` sau khi build chỉ liên kết tới DLL hệ thống của Windows như `KERNEL32.dll`, `ntdll.dll`, `api-ms-win-crt-*`, không cần cài thêm runtime bên ngoài).*
+
+### 2.2 Kiểm thử và biên dịch bản Release
+
+```powershell
+cd fabric-nest
+
+# Chạy toàn bộ 22 unit test ở chế độ tối ưu release
+cargo test --release
+
+# Biên dịch file thực thi tại fabric-nest\target\release\fabric-nest.exe
+cargo build --release
+```
+
+> Quan trọng: Do `fabric-nest/.cargo/config.toml` bật `-C target-cpu=native`, **máy nào tự chạy `cargo build --release` trên máy đó** (không copy file `.exe` build trên máy AMD Ryzen sang máy Intel i7 để tránh lệch tập lệnh CPU).
+
+### 2.3 Các lệnh CLI thường dùng
+
+```powershell
+# Xem hướng dẫn tham số
+.\fabric-nest\target\release\fabric-nest.exe --help
+
+# 1. Chạy giải 1 file đơn lẻ (mặc định --time-limit 105 giây, dùng toàn bộ luồng CPU)
+.\fabric-nest\target\release\fabric-nest.exe train\set_000000.json out\set_000000.json --time-limit 105 --threads 20 --seed 42
+
+# 2. Chạy giải tuần tự toàn bộ 1 thư mục (mỗi file nhận trọn số luồng và time-limit riêng)
+.\fabric-nest\target\release\fabric-nest.exe --dir train out_all --time-limit 105 --threads 20
+
+# 3. Chế độ chỉ kiểm tra tính hợp lệ và tính WA (--verify-only) cho 1 file hoặc cả thư mục
+.\fabric-nest\target\release\fabric-nest.exe --verify-only train\set_000000.json out\set_000000.json
+.\fabric-nest\target\release\fabric-nest.exe --verify-only --dir train out_all
+```
+
+### 2.4 Công cụ Python hỗ trợ phát triển (SVG & Benchmark 4 máy)
+
+Chỉ dùng thư viện chuẩn của Python 3.10+, không cần `pip install`:
+
+```powershell
+# Sinh lại 52 bộ kiểm thử cực biên trong stress_tests/
+python tools\gen_stress_tests.py
+
+# Xuất sơ đồ cắt ra file ảnh SVG (mở bằng trình duyệt bất kỳ để soi bố cục và khe cắt)
+python tools\render_svg.py train\set_000000.json out\set_000000.json out\set_000000.svg
+
+# Chạy benchmark phân tán trên 4 máy của đội (mỗi máy nhận đúng 250/1000 file):
+# - Máy 1: --shard 1/4
+# - Máy 2: --shard 2/4
+# - Máy 3 (i7 chủ đạo): --shard 3/4
+# - Máy 4: --shard 4/4
+python tools\benchmark.py --input-dir train --out-dir out_shard1 --shard 1/4 --time-limit 30 --csv shard1.csv
+```
+
+---
+
+## Kiến trúc thuật toán và kết quả thực nghiệm V1 -> V2
+
+### Các thành phần cốt lõi
+1. **Cận trên toán học an toàn cho đa giác lõm ($n_{\max}^{\text{strict}}$):** 71,9% mảnh rập trong `train/` là đa giác lõm với cạnh cong ngắn tới `0.056 mm`. Thay vì dùng công thức Steiner toàn chu vi (dễ tính thừa diện tích ở khe lõm gây cắt mất nghiệm hợp lệ), `offset.rs` tính cận dưới diện tích mở rộng Minkowski bán kính $r = (1 - \varepsilon)/2 = 0{,}4999995\text{ mm}$ qua các cạnh thuộc bao lồi $\text{Conv}(P)$, đảm bảo dừng ngay khi chạm tối ưu lý thuyết mà không bao giờ cắt nhầm nghiệm.
+2. **Lõi phát hiện va chạm 4 cấp + chuỗi biên chia 8 khúc:**
+   - Cấp 1: `UniformGrid` cập nhật tăng dần $O(1)$ không cấp phát heap.
+   - Cấp 2: Hệ đường tròn nội tiếp cực đại (`Medial-Axis Poles`) lưu dạng mảng phẳng SoA.
+   - Cấp 3: Đa giác bao ngoài rút gọn $\le 24$ đỉnh (biên an toàn $\ge 0{,}5005\text{ mm}$) cho mảnh $> 28$ đỉnh.
+   - Cấp 4: Đo khoảng cách Euclid `f64` chính xác có cắt tỉa theo 8 khúc cạnh liên tiếp (`[Aabb; 8]`), loại bỏ ~95% cặp đoạn thẳng thừa trên rập 50–96 đỉnh.
+3. **Solver lai 2 tầng đa luồng không khóa:**
+   - **Tầng 1 (0,5–4 giây):** chạy song song `Periodic Interlocking Strip Tiling` (thử khối $k = 4, 3, 2, 1$ bộ và tìm kiếm nhị phân bước lặp lồng nhau $\Delta x$) cùng `Global Multi-Set Constructive` (quét lưới bitset `[u64; 4]` độ mịn `6 mm`, bắt tiếp xúc sát mép dọc `Flush-Y`, ghép cặp tự ăn khớp `180°` và trượt trọng lực 3 trục `-x -> ±y -> -x`).
+   - **Tầng 2 (tới mốc dừng mềm 105 giây):** hàm phạt trơn kết hợp độ sâu Poles và SAT tam giác tại chỗ khi `d == 0` (tránh mất hướng đẩy ở mũi nhọn ngoài Poles) + trọng số động GLS thưa nằm gọn trong L1 cache. Trước mỗi mức $n$, bố cục $n-1$ được trượt dồn trái hợp lệ (`Left-Gravity Compaction`), bộ mới được chèn vào khe ít chồng lấn nhất (`Least-Loss Smart Insertion`), sau đó toàn bộ worker chạy bất đồng bộ không khóa qua `Global Jump` kẹp chuẩn theo AABB xoay và `2-Phase Coordinate Descent` xuống độ mịn `0.04 mm, 0.018°`.
+
+### Kết quả đo đối chứng trên máy Ryzen 5 (12 luồng)
+
+- **Trên toàn bộ 52 bộ `stress_tests/` (`--time-limit 2.5`):**
+  - Hợp lệ: **52/52 (100%)**.
+  - Bản V1 đạt `total_n = 1.270` (`total_WA = 187,75 triệu mm²`) -> **Bản V2 đạt `total_n = 1.380` (+110 bộ)**, giảm tổng vải thừa xuống `154,47 triệu mm²` (**tiết kiệm 33,28 triệu mm²**, giảm ~18% vải thừa).
+- **Trên 17 file đối chứng đầu tiên của Shard 1 (`set_000000..set_000064` bước 4, `--time-limit 30`):**
+  - Hợp lệ: **17/17 (100%)**.
+  - Tăng số bộ trên **15/17 file** (0 file giảm): tổng số bộ tăng từ **`207` lên `226` bộ (+19 bộ)**, hiệu suất vải trung bình tăng từ **`60,99%` lên `67,15%`** (nhiều file vượt `70%–72,86%`), giảm **`9,55 triệu mm²`** vải thừa chỉ trên 17 file.
+
+### Bản V3 trên nhánh `develop` (đo trên Ryzen 5, cùng máy, cùng lúc với bản V2)
+
+Hai thay đổi:
+- Hàm phạt và kiểm tra va chạm chỉ tính khoảng cách chính xác tới ngưỡng `1.0005 mm` (`polygon_polygon_dist_chunked_upto`). Kết quả vẫn chính xác khi `d < 1.0005`, nhưng bỏ qua được các cặp đoạn thẳng ở xa. Stage 2 đạt 250k–620k lần đánh giá/giây.
+- Worker nén (`WorkerKind::Compress`): nếu một mức `n+1` chưa giải xong sau 1 giây, 1–2 luồng chuyển sang rút ngắn bố cục `n` theo kiểu Sparrow. Các worker khác khi khởi động lại sẽ lấy bố cục ngắn nhất đã qua kiểm tra.
+
+### Bản V4: Hoàn thiện toàn bộ lộ trình tối ưu và chốt an toàn thi đấu
+
+Các nâng cấp chính:
+- Tầng 1 ([tiling.rs](fabric-nest/src/solver/tiling.rs), [constructive.rs](fabric-nest/src/solver/constructive.rs), [pair.rs](fabric-nest/src/solver/pair.rs), [offset.rs](fabric-nest/src/geom/offset.rs)): sửa lỗi hụt 1 ULP dấu phẩy động ở biên xuất phát `x0 = 0`, sửa bước nhảy né vật cản sang `max`, tìm kiếm cục bộ tối ưu bước lặp `pitch` với ngân sách chia đều theo từng khối `k`, ghép mảnh nhỏ vào hốc lõm `Conv(A) \ A`, xếp hạng ứng viên theo `(n, -used_max_x)` và tinh chỉnh golden-section cho góc đường chéo hẹp `< 0.25°`.
+- Tầng 2 ([loss.rs](fabric-nest/src/solver/loss.rs), [sparrow.rs](fabric-nest/src/solver/sparrow.rs)): bổ sung cắt nhánh sớm `eval_piece_at_bounded` / `eval_piece_raw_bounded`, SAT tam giác chính xác đối xứng theo vùng giao AABB (bỏ `step_by`), gỡ toàn bộ placeholder chưa đặt khỏi `SpatialIndex` trước khi chèn bộ mới hoặc `ruin_and_recreate_hotspot`, thêm lượt dồn trái vi xoay, trượt tiếp tuyến theo cạnh bao lồi, lật `180°` khi hoán đổi mảnh, dừng sớm thích ứng có bảo vệ worker `StripShrink`, và kiểm tra `deadline` cứng dưới 120 giây bên trong mọi vòng lặp nặng.
+
+| Bộ đo | V2 | V3 | V4 |
+| :--- | :--- | :--- | :--- |
+| 52 `stress_tests/`, `--time-limit 2.5` | 52/52 hợp lệ, `total_n = 1.376` (`1.380`) | 52/52 hợp lệ, `total_n = 1.388` | 52/52 hợp lệ, `total_n = 1.453` (`total_WA = 148,34M mm²`) |
+| 8 file `ab_in/` (`train/`), `--time-limit 30` | 8/8 hợp lệ, `total_n = 135..136` (`~30,0s/file`) | 8/8 hợp lệ, `total_n = 141` (`~30,0s/file`) | 8/8 hợp lệ, `total_n = 145` (`avg_util = 71,03%`, `avg_time = 23,60s/file`) |
+
+Chi tiết 8 file `ab_in/` ở bản V4 (`--time-limit 30`, `--seed 42`): `set_000000` đạt 26 (`72,49%`), `set_000004` đạt 12 (`69,25%`, `21,70s`), `set_000012` đạt 20 (`68,70%`), `set_000020` đạt 31 (`72,95%`), `set_000028` đạt 17 (`74,20%`, `23,99s`), `set_000036` đạt 20 (`69,22%`, `22,81s`), `set_000048` đạt 7 (`68,57%`, `14,07s`), `set_000052` đạt 12 (`72,86%`, `16,09s`). Không có file nào giảm so với V2 và V3.
+
+Bật `FABRIC_NEST_TRACE=1` để in ra stderr số bộ và `used_max_x` sau Stage 1, thời gian giải từng mức `n`, số lần đánh giá/giây và chiều dài bố cục trước/sau khi nén.
+
+---
+
+## Hướng phát triển tiếp theo của dự án
+
+### 1. Hoàn thiện trước giờ thi Vòng loại (Hướng tới mốc 74%–80%+ trên máy chủ đạo i7-13650HX)
+- **Đo thực tế ở mốc `--time-limit 105` trên máy Intel Core i7-13650HX (20 luồng):** chạy thử nghiệm `--threads 16`, `18`, `20` để chọn cấu hình không bị hạ xung nhiệt khi tải liên tục, đồng thời đối chiếu chéo 10+ bộ kết quả lên cổng checker trực tuyến `https://it-hackathon-2026.vercel.app/`.
+- **Trượt tiếp xúc dọc biên (Boundary-Following / NFP Local Slide) ở Tầng 2:** khi một mảnh đã sát biên mảnh khác (`0 < d < 3 mm`), bổ sung bước trượt tiếp tuyến dọc theo vector cạnh gần nhất giúp mảnh tự lách qua eo hẹp nhanh hơn Coordinate Descent theo trục tọa độ.
+- **Tìm kiếm lân cận lớn theo cụm (Cluster Ruin-and-Recreate / LNS):** gom 1 vùng chữ nhật `800 × 750 mm` có mật độ vải thấp nhất, tháo toàn bộ mảnh trong vùng và xếp lại bằng bộ Constructive cục bộ kết hợp xoay tinh để giải phóng khoảng trống cho các bộ có nhiều tấm thân lớn (như `set_000048`, `set_000040`).
+- **Ghép cặp khác loại (Heterogeneous Pair Discovery):** mở rộng `pair.rs` từ cặp cùng loại xoay `180°` sang ghép sẵn 1 mảnh quần cong lõm với 1 mảnh đáp túi vừa khít hõm lõm thành "siêu mảnh" ở Tầng 1.
+
+### 2. Sẵn sàng mở rộng nhanh cho Vòng Chung kết
+Mã nguồn đã tách sẵn hợp đồng `Constraints` trong [model.rs](file:///e:/Hackathon/fabric-nest/src/model.rs) và hướng dẫn chi tiết từng bước sửa trong 10–20 phút tại [ARCHITECTURE.md](file:///e:/Hackathon/fabric-nest/ARCHITECTURE.md) cho các kịch bản phổ biến ở Vòng Chung kết:
+- **Vùng khuyết tật / lỗi trên tấm vải:** chỉ cần đọc tọa độ vùng lỗi từ JSON nạp vào `Constraints::defect_zones` (đã nối sẵn kiểm tra ở cả Tầng 1, hàm phạt Tầng 2 và `verifier.rs`).
+- **Canh sợi dọc vải (grainline) hoặc giới hạn tập góc xoay cho phép:** chuyển `RotationPolicy::Continuous` sang `RotationPolicy::AllowedAnglesRad(...)`.
+- **Cho phép lật mặt mảnh rập (mirror/flip):** bật `Constraints::allow_flip` để sinh thêm mẫu đối xứng gương và mở rộng hàm khớp `fit_rigid_polygon`.
+- **Đa cỡ sản phẩm (S/M/L) có trọng số hoặc tối thiểu hóa chiều dài vải cắt `L_used`:** tận dụng trực tiếp cơ chế thu hẹp `LayoutState::active_length` đã có sẵn trong nhánh `Strip-Shrink` của `sparrow.rs`.

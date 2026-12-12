@@ -1,0 +1,4 @@
+# Ignore large raw JSON datasets/outputs so graphify focuses on code and docs
+train/
+stress_tests/
+out_shard1/

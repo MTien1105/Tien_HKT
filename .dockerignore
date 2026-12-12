@@ -1,0 +1,8 @@
+.git
+fabric-nest/target
+out*
+*.csv
+*.svg
+~$*
+__pycache__
+*.pyc

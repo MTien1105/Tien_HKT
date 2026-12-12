@@ -1,0 +1,31 @@
+services:
+  # Chạy trực tiếp solver 1 file hoặc cả thư mục:
+  #   docker compose run --rm solver train/set_000000.json out/set_000000.json --time-limit 30
+  #   docker compose run --rm solver --dir train out --time-limit 105
+  solver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        RUSTFLAGS: "-C target-cpu=native"
+    image: fabric-nest:latest
+    network_mode: "none"
+    volumes:
+      - ./train:/workspace/train:ro
+      - ./stress_tests:/workspace/stress_tests:ro
+      - ./out:/workspace/out
+
+  # Chạy benchmark chia shard trên 4 máy (đổi 1/4 thành 2/4, 3/4, 4/4 trên từng máy):
+  #   docker compose run --rm benchmark --input-dir train --out-dir out --shard 1/4 --time-limit 30 --csv out/shard1.csv
+  benchmark:
+    image: fabric-nest:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    network_mode: "none"
+    entrypoint: ["python3", "tools/benchmark.py", "--bin", "/usr/local/bin/fabric-nest"]
+    volumes:
+      - ./train:/workspace/train:ro
+      - ./stress_tests:/workspace/stress_tests:ro
+      - ./tools:/workspace/tools:ro
+      - ./out:/workspace/out

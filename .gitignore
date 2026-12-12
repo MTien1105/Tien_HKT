@@ -1,0 +1,35 @@
+# Cargo intermediate compiler cache (keep prebuilt release binary tracked!)
+/fabric-nest/target/*
+!/fabric-nest/target/release/
+/fabric-nest/target/release/*
+!/fabric-nest/target/release/fabric-nest.exe
+/fabric-nest/target_dev/
+
+# Confidential registration documents
+01 - Hồ sơ đăng ký IT Hackathon.doc
+01 -*.doc
+01 -*.docx
+
+# Local benchmark, visualization outputs & scratch
+/ab_in/
+/ab_out*/
+/ab_*.csv
+/out/
+/out_all/
+/out_custom/
+/out_images/
+/out_lattice/
+/out_range/
+/out_shard1/
+
+# Local knowledge graph cache & machine paths
+/graphify-out/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Word / OS temporary lock files
+~$*
+.DS_Store
+Thumbs.db
