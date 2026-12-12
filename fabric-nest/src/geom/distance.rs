@@ -493,12 +493,12 @@ mod tests {
             let pa = &polys[rng.gen_range(0..polys.len())];
             let pb = &polys[rng.gen_range(0..polys.len())];
             let tfa = RigidTransform::new(
-                rng.gen_range(0.0..6.28),
+                rng.gen_range(0.0..std::f64::consts::TAU),
                 rng.gen_range(0.0..400.0),
                 rng.gen_range(0.0..400.0),
             );
             let tfb = RigidTransform::new(
-                rng.gen_range(0.0..6.28),
+                rng.gen_range(0.0..std::f64::consts::TAU),
                 rng.gen_range(0.0..400.0),
                 rng.gen_range(0.0..400.0),
             );

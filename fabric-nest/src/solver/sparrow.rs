@@ -44,12 +44,16 @@ struct LevelShared {
     stagnation_window_ms: u64,
     hopeless_min_ms: u64,
     hopeless_window_ms: u64,
+    mid_min_ms: u64,
+    mid_window_ms: u64,
     stagnation_loss_floor: f64,
     winner: Mutex<Option<(Vec<PlacedInstance>, Solution)>>,
     evals: AtomicU64,
     /// Shortest verified `n_target - 1` layout found by Compress workers this level.
     shortest_prev: Mutex<Option<Vec<PlacedInstance>>>,
     shortest_prev_len_bits: AtomicU64,
+    /// Precomputed shortest extended-strip lattice seeds for `n_target` (computed once in parallel per level).
+    lattice_seeds: Vec<(f64, Vec<PlacedInstance>)>,
 }
 
 impl LevelShared {
@@ -65,8 +69,10 @@ impl LevelShared {
             .saturating_duration_since(level_start)
             .as_millis() as u64;
         let window_ms = ((rem_ms * 42) / 100).max(if total_pieces > 600 { 22_000 } else { 16_000 });
-        let hopeless_min_ms = ((rem_ms * 22) / 100).clamp(12_000, 22_000);
-        let hopeless_window_ms = ((rem_ms * 26) / 100).clamp(10_000, 18_000);
+        let hopeless_min_ms = ((rem_ms * 20) / 100).clamp(10_000, 18_000);
+        let hopeless_window_ms = ((rem_ms * 22) / 100).clamp(9_000, 15_000);
+        let mid_min_ms = ((rem_ms * 36) / 100).clamp(18_000, 32_000);
+        let mid_window_ms = ((rem_ms * 28) / 100).clamp(14_000, 24_000);
         let loss_floor = 55.0 + 1.5 * (pieces_per_set as f64);
 
         Self {
@@ -81,11 +87,14 @@ impl LevelShared {
             stagnation_window_ms: window_ms,
             hopeless_min_ms,
             hopeless_window_ms,
+            mid_min_ms,
+            mid_window_ms,
             stagnation_loss_floor: loss_floor,
             winner: Mutex::new(None),
             evals: AtomicU64::new(0),
             shortest_prev: Mutex::new(None),
             shortest_prev_len_bits: AtomicU64::new(f64::INFINITY.to_bits()),
+            lattice_seeds: Vec::new(),
         }
     }
 
@@ -141,11 +150,12 @@ impl LevelShared {
         let since_drop = elapsed_ms.saturating_sub(last_drop);
         if self.high_util {
             elapsed_ms >= self.stagnation_window_ms && since_drop >= self.stagnation_window_ms
+        } else if cur_min > self.stagnation_loss_floor * 3.5 {
+            // Below 78% utilization, stop quickly when hopelessly stalled far above loss_floor
+            elapsed_ms >= self.hopeless_min_ms && since_drop >= self.hopeless_window_ms
         } else {
-            // Below 78% utilization, stop early only when hopelessly stalled far above loss_floor
-            cur_min > self.stagnation_loss_floor * 3.5
-                && elapsed_ms >= self.hopeless_min_ms
-                && since_drop >= self.hopeless_window_ms
+            // Mid-loss stalled tier (1.5x..3.5x loss_floor): protect tie-break time on 105s runs
+            elapsed_ms >= self.mid_min_ms && since_drop >= self.mid_window_ms
         }
     }
 
@@ -331,8 +341,8 @@ pub fn compact_valid_layout_left(
             .unwrap()
     });
 
-    for (step, &idx) in order.iter().enumerate() {
-        if (step & 15) == 0 && Instant::now() >= deadline {
+    for &idx in &order {
+        if Instant::now() >= deadline {
             break;
         }
         let spec_idx = state.instances[idx].spec_idx;
@@ -430,8 +440,8 @@ pub fn compact_valid_layout_left(
                 .unwrap()
         });
         const MICRO_DELTAS_DEG: [f64; 4] = [-5.0, -2.0, 2.0, 5.0];
-        for (step, &idx) in order.iter().enumerate() {
-            if (step & 15) == 0 && Instant::now() >= p2_deadline {
+        for &idx in &order {
+            if Instant::now() >= p2_deadline {
                 break;
             }
             let spec_idx = state.instances[idx].spec_idx;
@@ -606,8 +616,8 @@ fn evacuate_right_tail_zero_loss(
         .grid
         .collect_cavity_targets((global_max_x - 160.0).max(120.0), 52, &mut cav_pts);
 
-    for (step, &idx) in tail_order.iter().enumerate() {
-        if (step & 3) == 0 && Instant::now() >= deadline {
+    for &idx in &tail_order {
+        if Instant::now() >= deadline {
             break;
         }
         if cav_pts.is_empty() {
@@ -625,6 +635,9 @@ fn evacuate_right_tail_zero_loss(
 
         let mut placed_tf: Option<RigidTransform> = None;
         'pt_loop: for &pt in &cav_pts {
+            if Instant::now() >= deadline {
+                break 'pt_loop;
+            }
             if pt.x >= strict_cap_x {
                 continue;
             }
@@ -804,6 +817,104 @@ fn evacuate_right_tail_zero_loss(
     }
 }
 
+/// Short local Sparrow repair (200-500 ms) for near-valid Stage 1 / lattice layouts that have
+/// tiny (< 1 mm) gap grazes or slight right-edge overhang instead of rejecting them outright.
+pub fn repair_near_valid_layout(
+    prep: &PreparedProblem,
+    cand: &[PlacedInstance],
+    n_target: usize,
+    budget: Duration,
+    hard_deadline: Instant,
+) -> Option<(Vec<PlacedInstance>, Solution)> {
+    if cand.is_empty() || n_target == 0 || Instant::now() >= hard_deadline {
+        return None;
+    }
+    let sheet_l = prep.problem.length;
+    let repair_deadline = (Instant::now() + budget).min(hard_deadline);
+    let mut insts = cand.to_vec();
+
+    // Clamp any piece protruding slightly past `sheet_l` into `[0, sheet_l]` before local separation
+    for inst in &mut insts {
+        if inst.aabb.max_x > sheet_l - STAGE2_SHEET_MARGIN
+            || inst.aabb.min_x < STAGE2_SHEET_MARGIN
+            || inst.aabb.min_y < STAGE2_SHEET_MARGIN
+            || inst.aabb.max_y > prep.problem.width - STAGE2_SHEET_MARGIN
+        {
+            let spec_idx = inst.spec_idx;
+            let theta = inst.tf.theta;
+            let piv = current_world_pivot(prep, inst);
+            if let Some((lx, hx, ly, hy)) = valid_pivot_bounds(prep, spec_idx, theta, sheet_l) {
+                let tf = RigidTransform::around_pivot(
+                    theta,
+                    prep.pieces[spec_idx].pivot,
+                    Vec2::new(piv.x.clamp(lx, hx), piv.y.clamp(ly, hy)),
+                );
+                *inst = build_instance(prep, spec_idx, inst.set_id, tf);
+            }
+        }
+    }
+
+    let mut state = LayoutState::new(prep, insts, sheet_l);
+    if state.total_raw_loss <= 1e-12 {
+        let sol = instances_to_solution(prep, &state.instances);
+        let rep = verify_solution(&prep.problem, &sol);
+        if rep.valid && rep.n == n_target {
+            return Some((state.instances, sol));
+        }
+    }
+    if state.total_raw_loss > 48.0 {
+        return None;
+    }
+
+    let mut rng = StdRng::seed_from_u64(0x5EED_CAFE ^ (n_target as u64).wrapping_mul(0x9E37_79B9));
+    let mut step = 0usize;
+    while Instant::now() < repair_deadline {
+        step += 1;
+        if state.total_raw_loss <= 1e-12 {
+            state.recompute_all_losses(prep);
+            if state.total_raw_loss <= 1e-12 {
+                let sol = instances_to_solution(prep, &state.instances);
+                let rep = verify_solution(&prep.problem, &sol);
+                if rep.valid && rep.n == n_target {
+                    return Some((state.instances, sol));
+                }
+            }
+        }
+        let Some(p_idx) = pick_colliding_piece(&state, &mut rng) else {
+            state.recompute_all_losses(prep);
+            if state.total_raw_loss <= 1e-12 {
+                let sol = instances_to_solution(prep, &state.instances);
+                let rep = verify_solution(&prep.problem, &sol);
+                if rep.valid && rep.n == n_target {
+                    return Some((state.instances, sol));
+                }
+            }
+            break;
+        };
+        coordinate_descent_piece(prep, &mut state, p_idx, &mut rng);
+        if state.piece_raw[p_idx] > 0.0 && state.piece_raw[p_idx] <= 28.0 {
+            simplex_refine_piece(prep, &mut state, p_idx);
+        }
+        if step.is_multiple_of(6) && state.piece_raw[p_idx] > 0.0 && state.piece_raw[p_idx] <= 36.0
+        {
+            try_neighbor_push(prep, &mut state, p_idx, &mut rng);
+        }
+        if step.is_multiple_of(24) {
+            state.update_gls_weights(prep);
+        }
+    }
+
+    state.recompute_all_losses(prep);
+    if state.total_raw_loss <= 1e-12 {
+        let sol = instances_to_solution(prep, &state.instances);
+        let rep = verify_solution(&prep.problem, &sol);
+        if rep.valid && rep.n == n_target {
+            return Some((state.instances, sol));
+        }
+    }
+    None
+}
+
 pub fn run_stage2_portfolio(
     prep: &PreparedProblem,
     lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
@@ -821,17 +932,18 @@ pub fn run_stage2_portfolio(
         // Compact previous valid layout leftward before fanning out workers (throttled when > 650 pieces & tail is wide open)
         if !best_instances.is_empty()
             && (best_instances.len() <= 650
-                || (best_n % 6 == 0)
+                || best_n.is_multiple_of(6)
                 || used_length(&best_instances) > prep.problem.length * 0.88)
         {
-            best_instances = compact_valid_layout_left(prep, &best_instances, deadline);
+            let compact_cap = (Instant::now() + Duration::from_millis(650)).min(deadline);
+            best_instances = compact_valid_layout_left(prep, &best_instances, compact_cap);
         }
 
         let n_target = best_n + 1;
         let total_pieces = n_target * prep.pieces_per_set;
         let prev_util =
             ((best_n as f64) * prep.problem.set_area()) / prep.problem.sheet_area().max(1.0);
-        let shared = LevelShared::new(
+        let mut shared = LevelShared::new(
             Instant::now(),
             deadline,
             prep.pieces_per_set,
@@ -839,27 +951,119 @@ pub fn run_stage2_portfolio(
             prev_util,
         );
 
+        // Precompute extended-strip lattice seeds ONCE in parallel across all 12 deterministic variants
+        // so LatticeSeed workers never duplicate 850ms sequential scans or suffer wall-clock cutoff races!
+        let mut instant_win: Option<(Vec<PlacedInstance>, Solution)> = None;
+        if has_lattice && best_n >= 2 && Instant::now() + Duration::from_millis(500) < deadline {
+            let sheet_l = prep.problem.length;
+            let ext_cap = sheet_l * 1.20;
+            let seed_deadline = (Instant::now() + Duration::from_millis(650)).min(deadline);
+            let mut cands: Vec<(f64, Vec<PlacedInstance>)> = (0..12usize)
+                .into_par_iter()
+                .filter_map(|v| {
+                    let insts = crate::solver::lattice::pack_lattice_for_n(
+                        prep,
+                        lattice_cells,
+                        n_target,
+                        ext_cap,
+                        v,
+                        None,
+                        seed_deadline,
+                    )?;
+                    let mx = used_length(&insts);
+                    Some((mx, insts))
+                })
+                .collect();
+            cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let mut tried_repair = false;
+            for (mx, insts) in &cands {
+                if *mx <= sheet_l {
+                    let sol = instances_to_solution(prep, insts);
+                    let rep = verify_solution(&prep.problem, &sol);
+                    if rep.valid && rep.n == n_target {
+                        instant_win = Some((insts.clone(), sol));
+                        break;
+                    }
+                    // Repair near-valid lattice layout instead of rejecting (at most once per level)
+                    if !tried_repair {
+                        tried_repair = true;
+                        if let Some(repaired) = repair_near_valid_layout(
+                            prep,
+                            insts,
+                            n_target,
+                            Duration::from_millis(300),
+                            deadline,
+                        ) {
+                            instant_win = Some(repaired);
+                            break;
+                        }
+                    }
+                } else if !tried_repair && *mx <= sheet_l + 18.0 {
+                    // Slight right-edge overhang (<= 18 mm): try one fast local Sparrow repair before full Stage 2
+                    tried_repair = true;
+                    if let Some(repaired) = repair_near_valid_layout(
+                        prep,
+                        insts,
+                        n_target,
+                        Duration::from_millis(300),
+                        deadline,
+                    ) {
+                        instant_win = Some(repaired);
+                        break;
+                    }
+                }
+            }
+            if instant_win.is_none() {
+                let mut kept: Vec<(f64, Vec<PlacedInstance>)> = Vec::with_capacity(6);
+                for (mx, insts) in cands {
+                    if mx > sheet_l * 1.18 {
+                        break;
+                    }
+                    if !kept.iter().any(|(kmx, _)| (kmx - mx).abs() < 0.25) {
+                        kept.push((mx, insts));
+                        if kept.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                shared.lattice_seeds = kept;
+            }
+        }
+
         let prev_layout = &best_instances;
-        (0..num_workers).into_par_iter().for_each(|w_id| {
-            let kind = assign_worker_kind(w_id, num_workers, best_n, total_pieces, has_lattice);
-            let seed = base_seed
-                .wrapping_add((n_target as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                .wrapping_add((w_id as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-            let mut rng = StdRng::seed_from_u64(seed);
+        let prev_len = used_length(prev_layout);
+        let sheet_l = prep.problem.length;
+        let won = if let Some(win) = instant_win {
+            Some(win)
+        } else {
+            (0..num_workers).into_par_iter().for_each(|w_id| {
+                let kind = assign_worker_kind(
+                    w_id,
+                    num_workers,
+                    best_n,
+                    total_pieces,
+                    has_lattice,
+                    prev_len,
+                    sheet_l,
+                );
+                let seed = base_seed
+                    .wrapping_add((n_target as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    .wrapping_add((w_id as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let mut rng = StdRng::seed_from_u64(seed);
 
-            run_single_worker(
-                prep,
-                lattice_cells,
-                prev_layout,
-                n_target,
-                kind,
-                w_id,
-                &mut rng,
-                &shared,
-            );
-        });
-
-        let won = shared.winner.lock().unwrap().take();
+                run_single_worker(
+                    prep,
+                    lattice_cells,
+                    prev_layout,
+                    n_target,
+                    kind,
+                    w_id,
+                    &mut rng,
+                    &shared,
+                );
+            });
+            shared.winner.lock().unwrap().take()
+        };
         if trace {
             let secs = shared.level_start.elapsed().as_secs_f64().max(1e-3);
             let evals = shared.evals.load(Ordering::Relaxed) as f64;
@@ -875,7 +1079,7 @@ pub fn run_stage2_portfolio(
                 won.is_some(),
                 secs,
                 evals / secs,
-                used_length(prev_layout),
+                prev_len,
                 compressed
             );
         }
@@ -897,6 +1101,8 @@ fn assign_worker_kind(
     base_n: usize,
     total_pieces: usize,
     has_lattice: bool,
+    prev_len: f64,
+    sheet_l: f64,
 ) -> WorkerKind {
     if base_n == 0 {
         return WorkerKind::FromScratch;
@@ -904,9 +1110,9 @@ fn assign_worker_kind(
     if num_workers == 1 {
         return WorkerKind::SmartInSheet;
     }
-    let n_compress = if num_workers >= 12 {
+    let n_compress = if num_workers >= 16 && prev_len > sheet_l * 0.975 {
         2
-    } else if num_workers >= 4 {
+    } else if num_workers >= 6 {
         1
     } else {
         0
@@ -919,7 +1125,7 @@ fn assign_worker_kind(
     if total_pieces >= 180 && base_n >= 5 {
         if slot < 24 {
             WorkerKind::SmartInSheet
-        } else if slot < 62 {
+        } else if slot < 60 {
             WorkerKind::StripShrink
         } else if use_lat && slot < 82 {
             WorkerKind::LatticeSeed
@@ -930,7 +1136,7 @@ fn assign_worker_kind(
         }
     } else if slot < 30 {
         WorkerKind::SmartInSheet
-    } else if slot < 72 {
+    } else if slot < 70 {
         WorkerKind::StripShrink
     } else if use_lat && slot < 92 {
         WorkerKind::LatticeSeed
@@ -956,11 +1162,17 @@ fn run_single_worker(
     let sheet_l = prep.problem.length;
 
     if kind == WorkerKind::Compress {
-        // Search like a normal worker for the first second; quick levels finish before compression starts.
-        let until = (shared.level_start + Duration::from_secs(1)).min(shared.hard_deadline);
+        // Search like a normal worker briefly; start compressing early on tight layouts (`prev_len > 0.88 * L`).
+        let wait_ms = if used_length(prev_layout) > sheet_l * 0.88 {
+            350
+        } else {
+            900
+        };
+        let until = (shared.level_start + Duration::from_millis(wait_ms)).min(shared.hard_deadline);
         let mut state = build_initial_worker_state(
             prep,
             lattice_cells,
+            &shared.lattice_seeds,
             prev_layout,
             n_target,
             kind,
@@ -982,7 +1194,7 @@ fn run_single_worker(
             Some(until),
         );
         shared.flush_evals(&mut state);
-        run_compress_worker(prep, prev_layout, n_target - 1, rng, shared);
+        run_compress_worker(prep, lattice_cells, prev_layout, n_target - 1, rng, shared);
         return;
     }
 
@@ -1010,6 +1222,7 @@ fn run_single_worker(
     let mut state = build_initial_worker_state(
         prep,
         lattice_cells,
+        &shared.lattice_seeds,
         prev_layout,
         n_target,
         kind,
@@ -1037,6 +1250,7 @@ fn run_single_worker(
 fn build_initial_worker_state(
     prep: &PreparedProblem,
     lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
+    level_lattice_seeds: &[(f64, Vec<PlacedInstance>)],
     prev_layout: &[PlacedInstance],
     n_target: usize,
     kind: WorkerKind,
@@ -1060,6 +1274,7 @@ fn build_initial_worker_state(
         WorkerKind::LatticeSeed => init_lattice_seed(
             prep,
             lattice_cells,
+            level_lattice_seeds,
             prev_layout,
             n_target,
             worker_id + restart_idx * 5,
@@ -1242,7 +1457,7 @@ fn separate_loop(
 
         // 2b. Propagate local pressure wave by nudging a blocking neighbor into adjacent slack
         if steps_since_best > 0
-            && (steps_since_best % (gls_period / 2).max(12)) == 0
+            && steps_since_best.is_multiple_of((gls_period / 2).max(12))
             && state.piece_raw[p_idx] > 0.0
             && state.piece_raw[p_idx] <= 36.0
         {
@@ -1250,11 +1465,11 @@ fn separate_loop(
         }
 
         // 3. Periodic GLS boost + Swap escape + Non-local Sparrow Teleport on deep local traps
-        if steps_since_best > 0 && (steps_since_best % gls_period) == 0 {
+        if steps_since_best > 0 && steps_since_best.is_multiple_of(gls_period) {
             state.update_gls_weights(prep);
             try_swap_escape(prep, state, p_idx, rng);
 
-            if (steps_since_best % (gls_period * 2)) == 0 && state.piece_raw[p_idx] > 0.0 {
+            if steps_since_best.is_multiple_of(gls_period * 2) && state.piece_raw[p_idx] > 0.0 {
                 try_nonlocal_teleport(prep, state, p_idx, &sparse_pts, rng);
             }
 
@@ -1268,9 +1483,9 @@ fn separate_loop(
         //    (or immediate hot-restart when a Compress worker significantly shortened `prev_layout`!)
         let latest_short_len = shared.shortest_prev_len();
         let compress_breakthrough = !prev_layout.is_empty()
-            && latest_short_len + 85.0 < cur_base_len
+            && latest_short_len + 35.0 < cur_base_len
             && steps_since_best >= gls_period * 2
-            && best_local_raw > 18.0;
+            && best_local_raw > 14.0;
 
         let near_sheet_shrink =
             state.active_length > sheet_l && state.active_length <= sheet_l * 1.035;
@@ -1304,6 +1519,7 @@ fn separate_loop(
                 *state = build_initial_worker_state(
                     prep,
                     lattice_cells,
+                    &shared.lattice_seeds,
                     base,
                     n_target,
                     next_kind,
@@ -1322,8 +1538,7 @@ fn separate_loop(
                 continue;
             }
 
-            for idx in 0..n_pieces {
-                let tf = best_snapshot[idx];
+            for (idx, &tf) in best_snapshot.iter().enumerate() {
                 state.move_piece(prep, idx, tf);
             }
             ruin_and_recreate_hotspot(prep, state, &mut sparse_pts, rng, shared);
@@ -1354,14 +1569,41 @@ fn right_tail_mass(insts: &[PlacedInstance], ref_len: f64) -> f64 {
         .sum::<f64>()
 }
 
-/// Hybrid Elastic-Cavity & Seam-Squeeze compression of a valid `base_n`-set layout:
-/// - 70% rounds: picks a rightmost frontier piece, drops it into the minimum-overlap interior cavity
-///   (`raw_loss <= 44.0`), and runs an ultra-fast Localized Active-Subproblem Sparrow on only the 12-24
-///   pieces surrounding the cavity so tight holes expand elastically by 5-20 mm!
-/// - 30% rounds: Sparrow-style seam squeeze across the layout.
+/// Picks an x-seam cut biased toward actual vertical band boundaries (lowest piece-crossing density)
+/// so Mode B squeezes between lattice bands instead of slicing straight through a dense tiled band.
+fn pick_low_density_seam(insts: &[PlacedInstance], best_len: f64, rng: &mut StdRng) -> f64 {
+    const BINS: usize = 24;
+    if insts.is_empty() || best_len < 200.0 {
+        return best_len * rng.gen_range(0.15..0.85);
+    }
+    let mut cross = [0.0_f64; BINS];
+    for inst in insts {
+        let h = inst.aabb.height().max(1.0);
+        for (bi, slot) in cross.iter_mut().enumerate() {
+            let x = best_len * ((bi as f64 + 1.0) / ((BINS + 1) as f64));
+            if inst.aabb.min_x < x && inst.aabb.max_x > x {
+                *slot += h;
+            }
+        }
+    }
+    let mut ranked: [(usize, f64); BINS] = std::array::from_fn(|i| (i, cross[i]));
+    ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    let pick_pool = 6.min(BINS);
+    let chosen_bin = ranked[rng.gen_range(0..pick_pool)].0;
+    let base_x = best_len * ((chosen_bin as f64 + 1.0) / ((BINS + 1) as f64));
+    let jitter = (best_len / ((BINS + 1) as f64)) * rng.gen_range(-0.35..0.35);
+    (base_x + jitter).clamp(best_len * 0.08, best_len * 0.92)
+}
+
+/// Hybrid Elastic-Cavity, Lattice-Recompress & Band-Seam/Frontier compression of a valid `base_n`-set layout:
+/// - Initial pass: tries tighter lattice re-pack (`best_len - 10 mm`) + left-gravity compaction.
+/// - Mode A: Localized Elastic Cavity Evacuation of rightmost frontier pieces into interior cavities.
+/// - Mode B: Alternates Frontier-Only StripShrink and Low-Density Band-Seam Squeeze with a 650 ms per-round cap.
+///
 /// Publishes every verified shorter layout monotonically into `shared.publish_shortest_prev`.
 fn run_compress_worker(
     prep: &PreparedProblem,
+    lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
     prev_layout: &[PlacedInstance],
     base_n: usize,
     rng: &mut StdRng,
@@ -1374,10 +1616,47 @@ fn run_compress_worker(
     let mut best_len = used_length(&best);
     let mut best_mass = right_tail_mass(&best, best_len);
     let n_pieces = best.len();
-    let gls_period = n_pieces.clamp(28, 150);
-    let stall_limit = gls_period * 6;
+    let gls_period = n_pieces.clamp(28, 140);
+    let stall_limit = gls_period * 4;
     let mut sparse = Vec::with_capacity(16);
     let mut round = 0usize;
+
+    // Initial Lattice-Recompress bridge: if `lattice_cells` exist, probe tighter lattice variants at `base_n`
+    if !lattice_cells.is_empty()
+        && lattice_cells.iter().any(|c| !c.is_empty())
+        && base_n >= 2
+        && !shared.should_stop()
+    {
+        let re_deadline = (Instant::now() + Duration::from_millis(320)).min(shared.hard_deadline);
+        let try_cap = (best_len - 8.0).max(100.0);
+        for v in 0..6usize {
+            if shared.should_stop() || Instant::now() >= re_deadline {
+                break;
+            }
+            let var = (v * 2 + rng.gen_range(0..2)) % 12;
+            if let Some(cand) = crate::solver::lattice::pack_lattice_for_n(
+                prep,
+                lattice_cells,
+                base_n,
+                try_cap,
+                var,
+                Some(&shared.found_valid),
+                re_deadline,
+            ) {
+                let cl = used_length(&cand);
+                if cl + 0.5 < best_len {
+                    let sol = instances_to_solution(prep, &cand);
+                    let rep = verify_solution(&prep.problem, &sol);
+                    if rep.valid && rep.n == base_n {
+                        best = cand;
+                        best_len = cl;
+                        best_mass = right_tail_mass(&best, best_len);
+                        shared.publish_shortest_prev(best.clone());
+                    }
+                }
+            }
+        }
+    }
 
     while !shared.should_stop() {
         round += 1;
@@ -1393,9 +1672,9 @@ fn run_compress_worker(
             }
         }
 
-        // Mode A (80%): Chain up to 8 consecutive Localized Elastic Cavity Evacuations so multi-row right columns
+        // Mode A: Chain up to 8 consecutive Localized Elastic Cavity Evacuations so multi-row right columns
         // peel completely before compacting leftward and publishing!
-        if n_pieces >= 6 && (round % 5) != 0 {
+        if n_pieces >= 6 && !round.is_multiple_of(3) {
             let mut chain_improved = false;
             for _chain in 0..8 {
                 if shared.should_stop() {
@@ -1454,14 +1733,35 @@ fn run_compress_worker(
             }
         }
 
-        // Mode B (30% or fallback): Global seam shift squeeze
-        let target = best_len * (1.0 - rng.gen_range(0.0025..0.008));
-        let seam = best_len * rng.gen_range(0.1..0.9);
-        let shift = best_len - target;
+        // Mode B: Alternate Frontier-Only StripShrink (never crushes interior lattice bands!)
+        // and Low-Density Band-Seam Squeeze, strictly capped at 650 ms per attempt!
+        let frontier_only = (round % 2) == 1;
+        let shrink_frac = if frontier_only {
+            rng.gen_range(0.0018..0.0055)
+        } else {
+            rng.gen_range(0.0015..0.0048)
+        };
+        let target = (best_len * (1.0 - shrink_frac)).max(best_len - 32.0);
+        let seam = pick_low_density_seam(&best, best_len, rng);
+        let shift = (best_len - target).max(2.0);
         let squeezed: Vec<PlacedInstance> = best
             .iter()
             .map(|inst| {
                 let piv = current_world_pivot(prep, inst);
+                if frontier_only {
+                    if inst.aabb.max_x <= target - STAGE2_SHEET_MARGIN {
+                        return inst.clone();
+                    }
+                    let mut p = piv;
+                    if let Some((lx, hx, ly, hy)) =
+                        valid_pivot_bounds(prep, inst.spec_idx, inst.tf.theta, target)
+                    {
+                        p = Vec2::new(p.x.clamp(lx, hx), p.y.clamp(ly, hy));
+                    }
+                    let pp = &prep.pieces[inst.spec_idx];
+                    let tf = RigidTransform::around_pivot(inst.tf.theta, pp.pivot, p);
+                    return build_instance(prep, inst.spec_idx, inst.set_id, tf);
+                }
                 if piv.x <= seam {
                     return inst.clone();
                 }
@@ -1478,11 +1778,15 @@ fn run_compress_worker(
             .collect();
         let mut state = LayoutState::new(prep, squeezed, target);
 
+        let round_deadline = (Instant::now() + Duration::from_millis(650)).min(shared.hard_deadline);
         let mut best_raw = f64::INFINITY;
         let mut stall = 0usize;
         let mut iter = 0usize;
         while !shared.should_stop() && stall < stall_limit {
             iter += 1;
+            if (iter & 15) == 0 && Instant::now() >= round_deadline {
+                break;
+            }
             if state.total_raw_loss <= 1e-12 {
                 state.recompute_all_losses(prep);
                 if state.total_raw_loss <= 1e-12 {
@@ -1493,6 +1797,7 @@ fn run_compress_worker(
                         if new_len + 0.05 < best_len {
                             best = state.instances.clone();
                             best_len = new_len;
+                            best_mass = right_tail_mass(&best, best_len);
                             shared.publish_shortest_prev(best.clone());
                         }
                     }
@@ -1521,8 +1826,14 @@ fn run_compress_worker(
                 if state.piece_raw[p_idx] > 0.0 && state.piece_raw[p_idx] <= 24.0 {
                     simplex_refine_piece(prep, &mut state, p_idx);
                 }
+                if iter.is_multiple_of(14)
+                    && state.piece_raw[p_idx] > 0.0
+                    && state.piece_raw[p_idx] <= 36.0
+                {
+                    try_neighbor_push(prep, &mut state, p_idx, rng);
+                }
             }
-            if stall > 0 && stall % gls_period == 0 {
+            if stall > 0 && stall.is_multiple_of(gls_period) {
                 state.update_gls_weights(prep);
             }
         }
@@ -1698,7 +2009,7 @@ fn try_elastic_cavity_evacuate_one(
             for (i, &w) in state.piece_weighted.iter().enumerate() {
                 if w > 0.0 && !in_neighborhood[i] {
                     let d = current_world_pivot(prep, &state.instances[i]).dist(cav_center);
-                    if grazed.as_ref().map_or(true, |(bw, _)| w > *bw) {
+                    if grazed.as_ref().is_none_or(|(bw, _)| w > *bw) {
                         grazed = Some((w, i));
                         if active_list.len() < 26 && d <= 580.0 {
                             in_neighborhood[i] = true;
@@ -1759,8 +2070,7 @@ fn pick_colliding_piece(state: &LayoutState, rng: &mut StdRng) -> Option<usize> 
     if best_idx.is_some() {
         return best_idx;
     }
-    for i in 0..n {
-        let w = state.piece_weighted[i];
+    for (i, &w) in state.piece_weighted.iter().enumerate().take(n) {
         if w > 0.0 {
             let noisy = w * rng.gen_range(0.8..1.2);
             if noisy > best_w {
@@ -1794,6 +2104,7 @@ fn try_global_jump(
 
     let mut best_tf = state.instances[idx].tf;
     let mut best_w = cur_w;
+    #[allow(clippy::type_complexity)]
     let mut top_cand: Option<(f64, Vec2, (f64, f64, f64, f64))> = None;
     let mut top_cand_w = cur_w * 1.45 + 18.0;
 
@@ -2064,10 +2375,11 @@ fn coordinate_descent_piece(
                 dirs[1] = (-step_xy, 0.0);
                 dirs[2] = (0.0, step_xy);
                 dirs[3] = (0.0, -step_xy);
-                dirs[4] = (step_xy * 0.70710678, step_xy * 0.70710678);
-                dirs[5] = (-step_xy * 0.70710678, step_xy * 0.70710678);
-                dirs[6] = (step_xy * 0.70710678, -step_xy * 0.70710678);
-                dirs[7] = (-step_xy * 0.70710678, -step_xy * 0.70710678);
+                let diag = step_xy * std::f64::consts::FRAC_1_SQRT_2;
+                dirs[4] = (diag, diag);
+                dirs[5] = (-diag, diag);
+                dirs[6] = (diag, -diag);
+                dirs[7] = (-diag, -diag);
                 let n_dirs = if has_poly_edge {
                     dirs[8] = (step_xy * tcos, step_xy * tsin);
                     dirs[9] = (-step_xy * tcos, -step_xy * tsin);
@@ -2328,7 +2640,7 @@ fn try_neighbor_push(
             &state.instances[nb],
             prep,
         );
-        if pl > 0.0 && blocker.as_ref().map_or(true, |(bp, _)| pl > *bp) {
+        if pl > 0.0 && blocker.as_ref().is_none_or(|(bp, _)| pl > *bp) {
             blocker = Some((pl, nb));
         }
     }
@@ -2464,7 +2776,7 @@ fn try_swap_escape(
             state.move_piece(prep, j, new_tf_b);
             let cur_loss = state.total_raw_loss;
             if cur_loss + 1e-5 < loss_before
-                && best_pair.as_ref().map_or(true, |(bl, _, _)| cur_loss < *bl)
+                && best_pair.as_ref().is_none_or(|(bl, _, _)| cur_loss < *bl)
             {
                 best_pair = Some((cur_loss, new_tf_a, new_tf_b));
             }
@@ -2788,7 +3100,7 @@ fn init_strip_shrink_smart(
     // True Extended-Strip Sparrow warm-start:
     // 1) Half of StripShrink workers pack `n_target` sets cleanly (`0.0` overlap, including 1500 mm column-mix
     //    and balanced wave-knapsack!) on `[0, ext_c_len]` up to 960 pieces!
-    if (variant % 2) == 0
+    if variant.is_multiple_of(2)
         && n_target * prep.pieces_per_set <= 960
         && !abort_flag.load(Ordering::Relaxed)
         && Instant::now() + Duration::from_millis(950) < deadline
@@ -2851,7 +3163,8 @@ fn init_strip_shrink_smart(
 #[allow(clippy::too_many_arguments)]
 fn init_lattice_seed(
     prep: &PreparedProblem,
-    lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
+    _lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
+    level_lattice_seeds: &[(f64, Vec<PlacedInstance>)],
     prev_layout: &[PlacedInstance],
     n_target: usize,
     variant: usize,
@@ -2860,64 +3173,40 @@ fn init_lattice_seed(
     deadline: Instant,
 ) -> LayoutState {
     let sheet_l = prep.problem.length;
-    if !abort_flag.load(Ordering::Relaxed)
-        && Instant::now() + Duration::from_millis(350) < deadline
-        && lattice_cells.iter().any(|c| !c.is_empty())
-    {
-        let ext_cap = sheet_l * 1.20;
-        let seed_deadline = (Instant::now() + Duration::from_millis(850)).min(deadline);
-        // Scan up to all 12 lattice band variants (rotated by `variant`) so LatticeSeed workers always
-        // find the shortest extended-strip topology (e.g. 6005 mm for n+1) rather than 2 random variants!
-        let mut cands: Vec<(f64, Vec<PlacedInstance>)> = Vec::with_capacity(6);
-        for step in 0..12usize {
-            if Instant::now() >= seed_deadline || abort_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let v = (variant.wrapping_mul(5) + step) % 12;
-            if let Some(insts) = crate::solver::lattice::pack_lattice_for_n(
-                prep,
-                lattice_cells,
-                n_target,
-                ext_cap,
-                v,
-                Some(abort_flag),
-                seed_deadline,
-            ) {
-                let mx = used_length(&insts);
-                if mx <= sheet_l {
-                    return LayoutState::new(prep, insts, sheet_l);
-                }
-                cands.push((mx, insts));
-            }
-        }
-        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        let pick = if cands.len() >= 2 && (variant % 2 == 1) && cands[1].0 <= cands[0].0 + 65.0 {
-            cands.into_iter().nth(1)
+    if !abort_flag.load(Ordering::Relaxed) && !level_lattice_seeds.is_empty() {
+        let pick_idx = if level_lattice_seeds.len() >= 2
+            && level_lattice_seeds[1].0 <= level_lattice_seeds[0].0 + 85.0
+        {
+            variant % level_lattice_seeds.len().min(4)
         } else {
-            cands.into_iter().next()
+            variant % level_lattice_seeds.len().min(2)
         };
-        if let Some((max_x, mut ext_insts)) = pick {
-            if max_x <= sheet_l * 1.18 {
-                let start_active = (max_x - (max_x * 0.005).clamp(10.0, 26.0)).max(sheet_l);
-                for inst in &mut ext_insts {
-                    if inst.aabb.max_x > start_active - STAGE2_SHEET_MARGIN {
-                        let pp = &prep.pieces[inst.spec_idx];
-                        let piv = current_world_pivot(prep, inst);
-                        if let Some((lx, hx, ly, hy)) =
-                            valid_pivot_bounds(prep, inst.spec_idx, inst.tf.theta, start_active)
-                        {
-                            let jitter_y = rng.gen_range(-8.0..8.0);
-                            let tf = RigidTransform::around_pivot(
-                                inst.tf.theta,
-                                pp.pivot,
-                                Vec2::new(piv.x.clamp(lx, hx), (piv.y + jitter_y).clamp(ly, hy)),
-                            );
-                            *inst = build_instance(prep, inst.spec_idx, inst.set_id, tf);
-                        }
+        let (max_x, base_insts) = &level_lattice_seeds[pick_idx];
+        let max_x = *max_x;
+        let mut ext_insts = base_insts.clone();
+        if max_x <= sheet_l {
+            return LayoutState::new(prep, ext_insts, sheet_l);
+        }
+        if max_x <= sheet_l * 1.18 {
+            let start_active = (max_x - (max_x * 0.005).clamp(10.0, 26.0)).max(sheet_l);
+            for inst in &mut ext_insts {
+                if inst.aabb.max_x > start_active - STAGE2_SHEET_MARGIN {
+                    let pp = &prep.pieces[inst.spec_idx];
+                    let piv = current_world_pivot(prep, inst);
+                    if let Some((lx, hx, ly, hy)) =
+                        valid_pivot_bounds(prep, inst.spec_idx, inst.tf.theta, start_active)
+                    {
+                        let jitter_y = rng.gen_range(-8.0..8.0);
+                        let tf = RigidTransform::around_pivot(
+                            inst.tf.theta,
+                            pp.pivot,
+                            Vec2::new(piv.x.clamp(lx, hx), (piv.y + jitter_y).clamp(ly, hy)),
+                        );
+                        *inst = build_instance(prep, inst.spec_idx, inst.set_id, tf);
                     }
                 }
-                return LayoutState::new(prep, ext_insts, start_active);
             }
+            return LayoutState::new(prep, ext_insts, start_active);
         }
     }
     init_strip_shrink_smart(
@@ -2950,7 +3239,7 @@ fn init_from_scratch(
     items.sort_by(|a, b| prep.pieces[b.0].area.partial_cmp(&prep.pieces[a.0].area).unwrap());
 
     let cols = ((total as f64 * (sheet_l / sheet_w)).sqrt().ceil() as usize).max(1);
-    let rows = ((total + cols - 1) / cols).max(1);
+    let rows = total.div_ceil(cols).max(1);
     let dx = sheet_l / (cols as f64);
     let dy = sheet_w / (rows as f64);
 
@@ -2984,7 +3273,7 @@ fn build_periodic_block_sparrow_seed(
     rng: &mut StdRng,
     shared: &LevelShared,
 ) -> Option<Vec<PlacedInstance>> {
-    let k = if (worker_id % 2 == 0) && n_target >= 6 {
+    let k = if worker_id.is_multiple_of(2) && n_target >= 6 {
         2usize
     } else {
         1usize.max((n_target / 8).clamp(1, 3))
@@ -3063,7 +3352,7 @@ fn build_periodic_block_sparrow_seed(
             if b_state.piece_raw[p_idx] > 0.0 {
                 coordinate_descent_piece(prep, &mut b_state, p_idx, rng);
             }
-            if b_iter % gls_step == 0 {
+            if b_iter.is_multiple_of(gls_step) {
                 b_state.update_gls_weights(prep);
             }
         } else {
@@ -3226,7 +3515,7 @@ mod tests {
         let now = Instant::now();
         let shared = LevelShared::new(now, now + Duration::from_secs(3), prep.pieces_per_set, base_n + 1, 0.0);
         let mut rng = StdRng::seed_from_u64(7);
-        run_compress_worker(&prep, &base, base_n, &mut rng, &shared);
+        run_compress_worker(&prep, &[], &base, base_n, &mut rng, &shared);
 
         let short = shared.shortest_prev.lock().unwrap().clone();
         if let Some(short) = short {
@@ -3352,7 +3641,7 @@ mod tests {
         let now = Instant::now();
         let shared = LevelShared::new(now, now + Duration::from_millis(1200), 8, 2, 0.0);
         let mut rng = StdRng::seed_from_u64(42);
-        run_compress_worker(&prep, &insts, 1, &mut rng, &shared);
+        run_compress_worker(&prep, &[], &insts, 1, &mut rng, &shared);
 
         let short = shared
             .shortest_prev
@@ -3367,5 +3656,33 @@ mod tests {
             "expected rightmost PLUG evacuated into expanded jaw cavity, before={before_len:.1}, after={:.1}",
             used_length(&short)
         );
+    }
+
+    #[test]
+    fn repair_near_valid_layout_fixes_minor_gap_touch_instead_of_rejecting() {
+        let prob = read_problem_str(
+            r#"{"L": 1000, "W": 500, "pieces": [
+              {"id": "A", "quantity": 2, "vertices": [[0,0],[200,0],[200,150],[0,150]]}
+            ]}"#,
+        )
+        .unwrap();
+        let prep = PreparedProblem::new(prob.clone());
+        // Place two pieces with only 0.4 mm gap (< 1.0 mm required): verifier rejects, repair must fix!
+        let insts = vec![
+            build_instance(&prep, 0, 1, RigidTransform::new(0.0, 5.0, 5.0)),
+            build_instance(&prep, 0, 1, RigidTransform::new(0.0, 205.4, 5.0)),
+        ];
+        assert!(!verify_solution(&prob, &instances_to_solution(&prep, &insts)).valid);
+        let (repaired, sol) = repair_near_valid_layout(
+            &prep,
+            &insts,
+            1,
+            Duration::from_millis(300),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("repair_near_valid_layout must repair minor 0.4 mm gap touch");
+        assert_eq!(repaired.len(), 2);
+        let rep = verify_solution(&prob, &sol);
+        assert!(rep.valid && rep.n == 1, "errors: {:?}", rep.errors);
     }
 }

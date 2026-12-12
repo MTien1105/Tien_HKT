@@ -158,7 +158,7 @@ pub fn compute_poles(shape: &Shape, max_poles: usize) -> PolesSoa {
                             eff = uncovered;
                         }
                     }
-                    if eff > 0.15 && best_seed.map_or(true, |(_, bs)| eff > bs) {
+                    if eff > 0.15 && best_seed.is_none_or(|(_, bs)| eff > bs) {
                         best_seed = Some((p, eff));
                     }
                 }

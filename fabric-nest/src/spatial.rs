@@ -420,6 +420,18 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
 }
 
 #[cfg(test)]
+impl Aabb {
+    fn new_test(x: f64, y: f64) -> Self {
+        Self {
+            min_x: x,
+            min_y: y,
+            max_x: x + 80.0,
+            max_y: y + 80.0,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::geom::distance::circle_circle_dist;
@@ -494,16 +506,14 @@ mod tests {
     fn upsert_precise_leaves_concave_u_cavity_zero_density() {
         use crate::geom::distance::{build_edge_chunks, MAX_EDGE_CHUNKS};
         // Large U-shape [0..400] x [0..400] with deep open cavity [60..340] x [60..400]
-        let poly = vec![
-            Vec2::new(0.0, 0.0),
+        let poly = [Vec2::new(0.0, 0.0),
             Vec2::new(400.0, 0.0),
             Vec2::new(400.0, 400.0),
             Vec2::new(360.0, 400.0),
             Vec2::new(360.0, 40.0),
             Vec2::new(40.0, 40.0),
             Vec2::new(40.0, 400.0),
-            Vec2::new(0.0, 400.0),
-        ];
+            Vec2::new(0.0, 400.0)];
         // Add intermediate vertices so 8 edge chunks localize tightly around the arms
         let mut dense = Vec::new();
         for i in 0..poly.len() {
@@ -528,17 +538,5 @@ mod tests {
 
         grid.remove(0);
         assert!(grid.fine_counts.iter().all(|&c| c == 0));
-    }
-}
-
-#[cfg(test)]
-impl Aabb {
-    fn new_test(x: f64, y: f64) -> Self {
-        Self {
-            min_x: x,
-            min_y: y,
-            max_x: x + 80.0,
-            max_y: y + 80.0,
-        }
     }
 }

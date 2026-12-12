@@ -1,6 +1,6 @@
 use crate::geom::distance::{
-    build_edge_chunks, point_in_polygon, point_to_polygon_boundary_dist, polygon_circle_dist,
-    polygon_polygon_dist_chunked_upto, EdgeChunk, MAX_EDGE_CHUNKS,
+    build_edge_chunks, circle_circle_dist, point_in_polygon, point_to_polygon_boundary_dist,
+    polygon_circle_dist, polygon_polygon_dist_chunked_upto, EdgeChunk, MAX_EDGE_CHUNKS,
 };
 use crate::geom::offset::convex_hull;
 use crate::geom::{polygon_area, Aabb, RigidTransform, Vec2};
@@ -39,8 +39,8 @@ pub fn compute_candidate_angles(
             };
 
             // 0. Exact golden-section diagonal-fit angle for long pieces (e.g. 6175 x 10 in 6000 x 1500)
-            if hull.len() >= 2 {
-                if b0.width().hypot(b0.height()) > sheet_l * 0.90 {
+            if hull.len() >= 2
+                && b0.width().hypot(b0.height()) > sheet_l * 0.90 {
                     let excess = |theta: f64| -> f64 {
                         let (s, c) = theta.sin_cos();
                         let mut min_x = f64::INFINITY;
@@ -97,7 +97,6 @@ pub fn compute_candidate_angles(
                         raw.push(norm_ang(opt + std::f64::consts::PI));
                     }
                 }
-            }
 
             // 1. Align top longest convex-hull edges to 0, 90, 180, 270 degrees AND sheet diagonals
             let mut edge_angles: Vec<(f64, f64)> = Vec::with_capacity(hull.len());
@@ -272,6 +271,62 @@ fn angle_near(a: f64, b: f64, tol: f64) -> bool {
     d <= tol || (std::f64::consts::TAU - d) <= tol
 }
 
+/// Detects an interlocking half-period rotation phase (`PI / k`) for radial concave shapes
+/// such as even-pointed stars (8-point star -> 22.5 deg) or wavy gears (12 waves -> 15 deg),
+/// where a 180-deg flip maps teeth onto teeth instead of teeth into valleys.
+pub fn detect_radial_interlock_phase(poly: &[Vec2], area: f64, pivot: Vec2) -> Option<f64> {
+    if poly.len() < 8 {
+        return None;
+    }
+    let hull = convex_hull(poly);
+    if hull.len() < 4 {
+        return None;
+    }
+    let hull_area = polygon_area(&hull);
+    if hull_area <= 1e-6 {
+        return None;
+    }
+    let solidity = area / hull_area;
+    if solidity >= 0.87 {
+        return None;
+    }
+    let hb = Aabb::from_points(&hull);
+    let aspect = hb.width().max(hb.height()) / hb.width().min(hb.height()).max(1e-6);
+    if aspect > 1.38 {
+        return None;
+    }
+
+    // Count distinct radial peaks around pivot (merging hull vertices within 10 deg)
+    let mut peak_angs: Vec<f64> = Vec::with_capacity(hull.len());
+    let mut max_r = 0.0_f64;
+    for &p in &hull {
+        max_r = max_r.max(p.dist(pivot));
+    }
+    if max_r <= 1e-6 {
+        return None;
+    }
+    for &p in &hull {
+        let d = p - pivot;
+        if d.norm() >= 0.78 * max_r {
+            let a = d.y.atan2(d.x).rem_euclid(std::f64::consts::TAU);
+            if !peak_angs.iter().any(|&b| angle_near(a, b, 0.16)) {
+                peak_angs.push(a);
+            }
+        }
+    }
+    let k = peak_angs.len();
+    if !(4..=24).contains(&k) {
+        return None;
+    }
+    // Half-tooth phase shift = PI / k (e.g. 22.5 deg for 8-star, 15 deg for 12-tooth gear, 45 deg for 4-cross)
+    let phase = std::f64::consts::PI / (k as f64);
+    if phase > 0.06 && (std::f64::consts::PI - phase) > 0.06 {
+        Some(phase)
+    } else {
+        None
+    }
+}
+
 /// Discovers compact self-interlocking pairs:
 /// - `180 deg` anti-parallel docking (e.g. tapered trouser legs / trapezoids / L-shapes forming a rectangle)
 /// - `0 deg` parallel spoon-stacking (e.g. curved waistbands / C-arcs nesting into each other)
@@ -351,11 +406,19 @@ pub fn discover_self_pairs(
 
         let pi_theta = (theta + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU);
         let allow_180 = continuous_rot || angles.iter().any(|&a| angle_near(a, pi_theta, 0.02));
-        let mut partner_thetas = Vec::with_capacity(2);
+        let mut partner_thetas = Vec::with_capacity(3);
         if allow_180 {
             partner_thetas.push(pi_theta);
         }
         partner_thetas.push(theta); // 0-deg parallel spoon-stacking for curved arcs
+        if continuous_rot {
+            if let Some(phase) = detect_radial_interlock_phase(poly, area, pivot) {
+                let ph_theta = (theta + phase).rem_euclid(std::f64::consts::TAU);
+                if !partner_thetas.iter().any(|&x| angle_near(x, ph_theta, 0.03)) {
+                    partner_thetas.push(ph_theta);
+                }
+            }
+        }
 
         for partner_theta in partner_thetas {
             let tf_b0 = RigidTransform::around_pivot(partner_theta, pivot, Vec2::ZERO);
@@ -499,7 +562,7 @@ pub fn discover_self_pairs(
                     if norm_bdelta.x < -8.0 {
                         continue;
                     }
-                    if true_gain > 0.045 && best.as_ref().map_or(true, |(br, _)| rank > *br) {
+                    if true_gain > 0.045 && best.as_ref().is_none_or(|(br, _)| rank > *br) {
                         best = Some((
                             rank,
                             SelfPairTemplate {
@@ -547,7 +610,270 @@ pub fn discover_self_pairs(
 
 /// Discovers an asymmetric pocket-mate placement where a smaller `guest` piece fits inside
 /// a concave `host` polygon's convex-hull cavity (`Conv(host) \ host`) at distance >= `safe_gap`
-/// with minimal bounding-box expansion.
+/// Discovers up to `max_slots` mutually non-overlapping asymmetric pocket-mate placements where
+/// smaller `guest` instances fit inside a concave `host` polygon's convex-hull cavity (`Conv(host) \ host`)
+/// at distance >= `safe_gap` with minimal bounding-box expansion.
+/// Unlike naive area-ratio checks, this allows dense inserts whose area exceeds `host_area` (e.g. a solid
+/// rectangle inside a thin U/C frame) as long as `guest_area <= pocket_budget * 0.94`, and aligns guests
+/// by their rotated AABB center so off-center concave guests (Russian-doll C-frames) seat cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_pocket_mates(
+    host_spec: usize,
+    host_poly: &[Vec2],
+    host_area: f64,
+    host_pivot: Vec2,
+    host_angles: &[f64],
+    guest_spec: usize,
+    guest_shape: &Shape,
+    guest_clean_poly: &[Vec2],
+    guest_area: f64,
+    guest_pivot: Vec2,
+    guest_angles: &[f64],
+    max_slots: usize,
+    safe_gap: f64,
+    deadline: Instant,
+) -> Vec<PocketMateTemplate> {
+    if host_poly.len() < 4 || max_slots == 0 || Instant::now() >= deadline {
+        return Vec::new();
+    }
+    let base_hull = convex_hull(host_poly);
+    let conv_area = polygon_area(&base_hull);
+    let pocket_budget = (conv_area - host_area).max(0.0);
+    if conv_area <= 1e-6 || (host_area / conv_area) >= 0.86 || guest_area > pocket_budget * 0.94 {
+        return Vec::new();
+    }
+
+    // Fast O(1) inscribed-circle clearance gate (relaxed for concave guests like nested U/C frames)
+    let guest_min_r = match guest_shape {
+        Shape::Circle { radius } => *radius + safe_gap * 0.95,
+        Shape::Polygon { .. } => (guest_area / std::f64::consts::PI).sqrt() * 0.30 + safe_gap * 0.5,
+    };
+    let mut rot_host = Vec::with_capacity(host_poly.len());
+    let mut rot_guest0 = Vec::with_capacity(guest_clean_poly.len());
+    let mut rot_guest = Vec::with_capacity(guest_clean_poly.len());
+    let mut best_group: (f64, Vec<PocketMateTemplate>) = (0.0, Vec::new());
+
+    let heavy = host_poly.len() > 80 || guest_clean_poly.len() > 80;
+    let nx = if heavy { 11usize } else { 15usize };
+    let ny = if heavy { 11usize } else { 15usize };
+
+    for &h_theta in host_angles.iter().take(if heavy { 2 } else { 4 }) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let tf_h = RigidTransform::around_pivot(h_theta, host_pivot, Vec2::ZERO);
+        tf_h.apply_into(host_poly, &mut rot_host);
+        let mut chunks_h = [EdgeChunk::default(); MAX_EDGE_CHUNKS];
+        let nh_c = build_edge_chunks(&rot_host, &mut chunks_h);
+        let ch = &chunks_h[..nh_c];
+        let box_h = Aabb::from_points(&rot_host);
+        let hull_h = convex_hull(&rot_host);
+        let box_h_area = box_h.width() * box_h.height();
+
+        let mut cav_pts: Vec<(f64, Vec2)> = Vec::with_capacity(nx * ny / 2);
+        let mut cav_box = Aabb::EMPTY;
+        for ix in 1..nx {
+            let px = box_h.min_x + box_h.width() * (ix as f64) / (nx as f64);
+            for iy in 1..ny {
+                let py = box_h.min_y + box_h.height() * (iy as f64) / (ny as f64);
+                let pt = Vec2::new(px, py);
+                if point_in_polygon(pt, &hull_h) && !point_in_polygon(pt, &rot_host) {
+                    cav_box.min_x = cav_box.min_x.min(px);
+                    cav_box.max_x = cav_box.max_x.max(px);
+                    cav_box.min_y = cav_box.min_y.min(py);
+                    cav_box.max_y = cav_box.max_y.max(py);
+                    let clr = point_to_polygon_boundary_dist(pt, &rot_host);
+                    if clr >= guest_min_r {
+                        cav_pts.push((clr, pt));
+                    }
+                }
+            }
+        }
+        if cav_pts.is_empty() && cav_box.min_x > cav_box.max_x {
+            continue;
+        }
+        cav_pts.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+
+        // Pick diverse cavity seeds: cavity AABB center first (ideal for deep U/C frames),
+        // followed by spatially separated high-clearance peaks (ideal for multi-valley stars/combs/crosses).
+        let mut seeds: Vec<Vec2> = Vec::with_capacity(8);
+        if cav_box.min_x <= cav_box.max_x {
+            let cav_c = Vec2::new(
+                0.5 * (cav_box.min_x + cav_box.max_x),
+                0.5 * (cav_box.min_y + cav_box.max_y),
+            );
+            if point_in_polygon(cav_c, &hull_h) && !point_in_polygon(cav_c, &rot_host) {
+                seeds.push(cav_c);
+            }
+        }
+        let min_seed_sep = (guest_min_r * 1.35).max(16.0);
+        for &(_, pt) in &cav_pts {
+            if seeds.len() >= 7 {
+                break;
+            }
+            if !seeds.iter().any(|&s| s.dist(pt) < min_seed_sep) {
+                seeds.push(pt);
+            }
+        }
+        if seeds.is_empty() {
+            continue;
+        }
+
+        let step1 = (box_h.width().min(box_h.height()) * 0.035).clamp(2.0, 12.0);
+        let step2 = step1 * 2.2;
+        let mut accepted: Vec<(PocketMateTemplate, Vec<Vec2>, Vec2, Aabb)> = Vec::new();
+
+        for &seed_pt in &seeds {
+            if accepted.len() >= max_slots || Instant::now() >= deadline {
+                break;
+            }
+            let mut best_slot: Option<(PocketMateTemplate, Vec<Vec2>, Vec2, Aabb)> = None;
+
+            for &g_theta in guest_angles.iter().take(if heavy { 4 } else { 8 }) {
+                let (bg0, g_box_center) = match guest_shape {
+                    Shape::Circle { radius } => (Aabb::from_circle(Vec2::ZERO, *radius), Vec2::ZERO),
+                    Shape::Polygon { .. } => {
+                        RigidTransform::around_pivot(g_theta, guest_pivot, Vec2::ZERO)
+                            .apply_into(guest_clean_poly, &mut rot_guest0);
+                        let b = Aabb::from_points(&rot_guest0);
+                        (
+                            b,
+                            Vec2::new(0.5 * (b.min_x + b.max_x), 0.5 * (b.min_y + b.max_y)),
+                        )
+                    }
+                };
+                if bg0.width() > box_h.width() * 1.15 || bg0.height() > box_h.height() * 1.15 {
+                    continue;
+                }
+                let base_off = seed_pt - g_box_center;
+
+                let fits_at = |cand_off: Vec2, rg: &mut Vec<Vec2>| -> (bool, Aabb) {
+                    let (ok_host, bg) = match guest_shape {
+                        Shape::Circle { radius } => {
+                            let d = polygon_circle_dist(&rot_host, cand_off, *radius);
+                            (d >= safe_gap, Aabb::from_circle(cand_off, *radius))
+                        }
+                        Shape::Polygon { .. } => {
+                            let tf_g = RigidTransform::around_pivot(g_theta, guest_pivot, cand_off);
+                            tf_g.apply_into(guest_clean_poly, rg);
+                            let bg = Aabb::from_points(rg);
+                            if !bg.intersects(box_h) {
+                                (false, bg)
+                            } else {
+                                (poly_pair_clear(&rot_host, ch, rg, safe_gap), bg)
+                            }
+                        }
+                    };
+                    if !ok_host {
+                        return (false, bg);
+                    }
+                    // Verify mutual clearance against already-accepted slots in this host
+                    for (_, prev_poly, prev_c, prev_box) in &accepted {
+                        if !bg.expanded(safe_gap).intersects(*prev_box) {
+                            continue;
+                        }
+                        let clear = match guest_shape {
+                            Shape::Circle { radius } => {
+                                circle_circle_dist(cand_off, *radius, *prev_c, *radius) >= safe_gap
+                            }
+                            Shape::Polygon { .. } => {
+                                let mut cp = [EdgeChunk::default(); MAX_EDGE_CHUNKS];
+                                let np = build_edge_chunks(prev_poly, &mut cp);
+                                poly_pair_clear(prev_poly, &cp[..np], rg, safe_gap)
+                            }
+                        };
+                        if !clear {
+                            return (false, bg);
+                        }
+                    }
+                    (true, bg)
+                };
+
+                let deltas = [
+                    Vec2::ZERO,
+                    Vec2::new(step1, 0.0),
+                    Vec2::new(-step1, 0.0),
+                    Vec2::new(0.0, step1),
+                    Vec2::new(0.0, -step1),
+                    Vec2::new(step2, 0.0),
+                    Vec2::new(-step2, 0.0),
+                    Vec2::new(0.0, step2),
+                    Vec2::new(0.0, -step2),
+                ];
+
+                for &delta in &deltas {
+                    let mut off = base_off + delta;
+                    let (ok0, _) = fits_at(off, &mut rot_guest);
+                    if !ok0 {
+                        continue;
+                    }
+                    // Binary tuck toward host pivot (0, 0) to seat guest deeper into concave pocket
+                    let mut lo = 0.25_f64;
+                    let mut hi = 1.0_f64;
+                    for _ in 0..6 {
+                        let mid = 0.5 * (lo + hi);
+                        if fits_at(off * mid, &mut rot_guest).0 {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    off = off * hi;
+                    let (ok, box_g) = fits_at(off, &mut rot_guest);
+                    if !ok {
+                        continue;
+                    }
+                    let comb = Aabb {
+                        min_x: box_h.min_x.min(box_g.min_x),
+                        min_y: box_h.min_y.min(box_g.min_y),
+                        max_x: box_h.max_x.max(box_g.max_x),
+                        max_y: box_h.max_y.max(box_g.max_y),
+                    };
+                    let extra_box = (comb.width() * comb.height() - box_h_area).max(0.0);
+                    let guest_box_area = (box_g.width() * box_g.height()).max(guest_area);
+                    let saved = guest_box_area - extra_box;
+                    if extra_box <= guest_area * 0.45
+                        && saved > guest_area * 0.45
+                        && best_slot
+                            .as_ref()
+                            .is_none_or(|(b, _, _, _)| saved > b.saved_area)
+                    {
+                        best_slot = Some((
+                            PocketMateTemplate {
+                                host_spec,
+                                guest_spec,
+                                host_theta: h_theta,
+                                guest_theta: g_theta,
+                                rel_offset: off,
+                                saved_area: saved,
+                            },
+                            rot_guest.clone(),
+                            off,
+                            box_g,
+                        ));
+                    }
+                }
+            }
+
+            if let Some(slot) = best_slot {
+                accepted.push(slot);
+            }
+        }
+
+        if !accepted.is_empty() {
+            let total_saved: f64 = accepted.iter().map(|(pm, _, _, _)| pm.saved_area).sum();
+            if total_saved > best_group.0 {
+                best_group = (
+                    total_saved,
+                    accepted.into_iter().map(|(pm, _, _, _)| pm).collect(),
+                );
+            }
+        }
+    }
+    best_group.1
+}
+
+/// Discovers a single best asymmetric pocket-mate placement (wrapper over `discover_pocket_mates`).
 #[allow(clippy::too_many_arguments)]
 pub fn discover_pocket_mate(
     host_spec: usize,
@@ -564,131 +890,24 @@ pub fn discover_pocket_mate(
     safe_gap: f64,
     deadline: Instant,
 ) -> Option<PocketMateTemplate> {
-    if host_poly.len() < 4 || guest_area >= host_area * 0.65 || Instant::now() >= deadline {
-        return None;
-    }
-    let base_hull = convex_hull(host_poly);
-    let conv_area = polygon_area(&base_hull);
-    let pocket_budget = conv_area - host_area;
-    if conv_area <= 1e-6 || (host_area / conv_area) >= 0.84 || guest_area > pocket_budget * 0.75 {
-        return None;
-    }
-
-    // Fast O(1) inscribed-circle clearance gate: shallow trouser curves have max clearance < 10 mm
-    let guest_min_r = (guest_area / std::f64::consts::PI).sqrt() * 0.55 + safe_gap;
-    let mut rot_host = Vec::with_capacity(host_poly.len());
-    let mut rot_guest = Vec::with_capacity(guest_clean_poly.len());
-    let mut best: Option<PocketMateTemplate> = None;
-
-    for &h_theta in host_angles.iter().take(4) {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let tf_h = RigidTransform::around_pivot(h_theta, host_pivot, Vec2::ZERO);
-        tf_h.apply_into(host_poly, &mut rot_host);
-        let mut chunks_h = [EdgeChunk::default(); MAX_EDGE_CHUNKS];
-        let nh_c = build_edge_chunks(&rot_host, &mut chunks_h);
-        let ch = &chunks_h[..nh_c];
-        let box_h = Aabb::from_points(&rot_host);
-        let hull_h = convex_hull(&rot_host);
-        let box_h_area = box_h.width() * box_h.height();
-
-        let mut best_seed: Option<(f64, Vec2)> = None;
-        let nx = 9usize;
-        let ny = 9usize;
-        for ix in 1..nx {
-            let px = box_h.min_x + box_h.width() * (ix as f64) / (nx as f64);
-            for iy in 1..ny {
-                let py = box_h.min_y + box_h.height() * (iy as f64) / (ny as f64);
-                let pt = Vec2::new(px, py);
-                if point_in_polygon(pt, &hull_h) && !point_in_polygon(pt, &rot_host) {
-                    let clr = point_to_polygon_boundary_dist(pt, &rot_host);
-                    if clr >= guest_min_r && best_seed.as_ref().map_or(true, |(bc, _)| clr > *bc) {
-                        best_seed = Some((clr, pt));
-                    }
-                }
-            }
-        }
-        let Some((_, seed_pt)) = best_seed else {
-            continue;
-        };
-
-        let step = (box_h.width().min(box_h.height()) * 0.04).clamp(2.0, 14.0);
-        for &g_theta in guest_angles.iter().take(8) {
-            for delta in [
-                Vec2::ZERO,
-                Vec2::new(step, 0.0),
-                Vec2::new(-step, 0.0),
-                Vec2::new(0.0, step),
-                Vec2::new(0.0, -step),
-            ] {
-                let mut off = seed_pt + delta;
-                // Binary tuck toward host pivot (0, 0) to pull guest deeper into concave pocket
-                let mut lo = 0.25_f64;
-                let mut hi = 1.0_f64;
-                let fits_at = |cand_off: Vec2, rg: &mut Vec<Vec2>| -> (bool, Aabb) {
-                    match guest_shape {
-                        Shape::Circle { radius } => {
-                            let d = polygon_circle_dist(&rot_host, cand_off, *radius);
-                            (d >= safe_gap, Aabb::from_circle(cand_off, *radius))
-                        }
-                        Shape::Polygon { .. } => {
-                            let tf_g = RigidTransform::around_pivot(g_theta, guest_pivot, cand_off);
-                            tf_g.apply_into(guest_clean_poly, rg);
-                            let bg = Aabb::from_points(rg);
-                            if !bg.intersects(box_h) {
-                                (false, bg)
-                            } else {
-                                (poly_pair_clear(&rot_host, ch, rg, safe_gap), bg)
-                            }
-                        }
-                    }
-                };
-                let (mut ok, mut box_g) = fits_at(off, &mut rot_guest);
-                if ok {
-                    for _ in 0..6 {
-                        let mid = 0.5 * (lo + hi);
-                        let (m_ok, _) = fits_at(off * mid, &mut rot_guest);
-                        if m_ok {
-                            hi = mid;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-                    off = off * hi;
-                    let (f_ok, f_bg) = fits_at(off, &mut rot_guest);
-                    ok = f_ok;
-                    box_g = f_bg;
-                }
-                if !ok {
-                    continue;
-                }
-                let comb = Aabb {
-                    min_x: box_h.min_x.min(box_g.min_x),
-                    min_y: box_h.min_y.min(box_g.min_y),
-                    max_x: box_h.max_x.max(box_g.max_x),
-                    max_y: box_h.max_y.max(box_g.max_y),
-                };
-                let extra_box = (comb.width() * comb.height() - box_h_area).max(0.0);
-                let guest_box_area = (box_g.width() * box_g.height()).max(guest_area);
-                let saved = guest_box_area - extra_box;
-                if extra_box <= guest_area * 0.40
-                    && saved > guest_area * 0.50
-                    && best.as_ref().map_or(true, |b| saved > b.saved_area)
-                {
-                    best = Some(PocketMateTemplate {
-                        host_spec,
-                        guest_spec,
-                        host_theta: h_theta,
-                        guest_theta: g_theta,
-                        rel_offset: off,
-                        saved_area: saved,
-                    });
-                }
-            }
-        }
-    }
-    best
+    discover_pocket_mates(
+        host_spec,
+        host_poly,
+        host_area,
+        host_pivot,
+        host_angles,
+        guest_spec,
+        guest_shape,
+        guest_clean_poly,
+        guest_area,
+        guest_pivot,
+        guest_angles,
+        1,
+        safe_gap,
+        deadline,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Discovers a heterogeneous complementary pair between two distinct polygons (`host_area >= guest_area`,
@@ -823,7 +1042,7 @@ pub fn discover_hetero_mate(
                     let saved = indep_box - comb_area;
                     if comb_eff > indep_eff + 0.055
                         && saved > guest_area * 0.14
-                        && best.as_ref().map_or(true, |b| saved > b.saved_area)
+                        && best.as_ref().is_none_or(|b| saved > b.saved_area)
                     {
                         best = Some(PocketMateTemplate {
                             host_spec,
@@ -1015,7 +1234,7 @@ pub fn discover_pair_pocket_mate(
             let saved = guest_box_area - extra_box;
             if extra_box <= guest_area * 0.28
                 && saved > guest_area * 0.60
-                && best.as_ref().map_or(true, |b| saved > b.saved_area)
+                && best.as_ref().is_none_or(|b| saved > b.saved_area)
             {
                 best = Some(PocketMateTemplate {
                     host_spec,

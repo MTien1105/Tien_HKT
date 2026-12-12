@@ -134,7 +134,7 @@ pub fn solve_periodic_tiling(
             let periodic_sets = copies * k;
             let used_max_x = max_x + ((copies - 1) as f64) * pitch;
 
-            if best_periodic.as_ref().map_or(true, |(bs, bx, bp, _)| {
+            if best_periodic.as_ref().is_none_or(|(bs, bx, bp, _)| {
                 (periodic_sets, -used_max_x, -pitch) > (*bs, -*bx, -*bp)
             }) {
                 let mut layout = Vec::with_capacity(copies * block.len());
@@ -196,7 +196,7 @@ pub fn solve_periodic_tiling(
                             }
                             let p_sets2 = (1 + copies1) * k;
                             let u_max2 = max_x.max(b1_max_x + ((copies1 - 1) as f64) * pitch1);
-                            if best_periodic.as_ref().map_or(true, |(bs, bx, bp, _)| {
+                            if best_periodic.as_ref().is_none_or(|(bs, bx, bp, _)| {
                                 (p_sets2, -u_max2, -pitch1) > (*bs, -*bx, -*bp)
                             }) {
                                 let mut layout =
@@ -360,7 +360,22 @@ fn pack_compact_block_variant(
             }
         }
     }
+    let mut nest_depth = vec![0usize; prep.pieces.len()];
+    for s in 0..prep.pieces.len() {
+        let mut d = 0usize;
+        let mut cur = s;
+        while let Some(pm) = &prep.pieces[cur].pocket_mate {
+            d += 1;
+            cur = pm.host_spec;
+            if d > prep.pieces.len() {
+                break;
+            }
+        }
+        nest_depth[s] = d;
+    }
     items.sort_by(|a, b| {
+        let da = nest_depth[a.0];
+        let db = nest_depth[b.0];
         let pa = &prep.pieces[a.0];
         let pb = &prep.pieces[b.0];
         let ka = match variant % 3 {
@@ -373,15 +388,18 @@ fn pack_compact_block_variant(
             1 => pb.bounding_radius * pb.bounding_radius,
             _ => pb.area * 0.65 + pb.bounding_radius * 50.0,
         };
-        kb.partial_cmp(&ka)
-            .unwrap()
+        da.cmp(&db)
+            .then_with(|| kb.partial_cmp(&ka).unwrap())
             .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.cmp(&b.1))
     });
-    // Swap the top two distinct piece groups on variants >= 3 to escape greedy first-piece traps
-    if variant >= 3 && items.len() >= 2 {
+    // Swap the top two distinct root-level piece groups on variants >= 3 to escape greedy first-piece traps
+    if variant >= 3 && items.len() >= 2 && nest_depth[items[0].0] == 0 {
         let first_spec = items[0].0;
-        if let Some(pos) = items.iter().position(|x| x.0 != first_spec) {
+        if let Some(pos) = items
+            .iter()
+            .position(|x| x.0 != first_spec && nest_depth[x.0] == 0)
+        {
             items.swap(0, pos);
         }
     }
@@ -418,14 +436,26 @@ fn pack_compact_block_variant(
     }
     let mut cands = Vec::with_capacity(32);
     let mut open_self_anchor: Vec<Option<(Vec2, f64, bool)>> = vec![None; prep.pieces.len()];
-    // Indexed per `guest_spec` so multiple distinct guests sharing a concave host never consume each other's slot
-    let mut open_pocket_hosts: Vec<Vec<(Vec2, f64)>> = vec![Vec::new(); prep.pieces.len()];
+    // Indexed per `guest_spec`: `(host_center, host_theta, slot_idx)` so multi-cavity hosts
+    // (stars/combs/U-frames) expose every cavity slot without clobbering other guests.
+    let mut open_pocket_hosts: Vec<Vec<(Vec2, f64, usize)>> = vec![Vec::new(); prep.pieces.len()];
     let mut guests_of_host: Vec<Vec<usize>> = vec![Vec::new(); prep.pieces.len()];
     for (g_idx, g_pp) in prep.pieces.iter().enumerate() {
         if let Some(pm) = &g_pp.pocket_mate {
             guests_of_host[pm.host_spec].push(g_idx);
         }
     }
+    let push_host_slots = |h_spec: usize,
+                           h_center: Vec2,
+                           h_theta: f64,
+                           open_hosts: &mut [Vec<(Vec2, f64, usize)>]| {
+        for &g_idx in &guests_of_host[h_spec] {
+            let n_slots = prep.pieces[g_idx].pocket_slots.len().max(1);
+            for s in 0..n_slots {
+                open_hosts[g_idx].push((h_center, h_theta, s));
+            }
+        }
+    };
     let mut rem_spec_counts: Vec<usize> = prep
         .problem
         .pieces
@@ -448,30 +478,34 @@ fn pack_compact_block_variant(
 
         // 1. Asymmetric pocket-mate placement inside an already-placed concave host
         if use_pairs {
-            if let Some(pm) = &pp.pocket_mate {
+            if !pp.pocket_slots.is_empty() || pp.pocket_mate.is_some() {
                 let hosts = &mut open_pocket_hosts[spec_idx];
                 let mut matched_idx = None;
                 let mut chosen_guest = None;
-                for (hi, &(h_center, h_theta)) in hosts.iter().enumerate() {
+                for (hi, &(h_center, h_theta, slot_idx)) in hosts.iter().enumerate() {
+                    let pm = if slot_idx < pp.pocket_slots.len() {
+                        &pp.pocket_slots[slot_idx]
+                    } else if let Some(ref p0) = pp.pocket_mate {
+                        p0
+                    } else {
+                        continue;
+                    };
                     let opt_cfg = if angle_close(h_theta, pm.host_theta) {
-                        Some((1.0_f64, pm.guest_theta))
-                    } else if continuous
-                        && angle_close(
-                            h_theta,
-                            (pm.host_theta + std::f64::consts::PI)
-                                .rem_euclid(std::f64::consts::TAU),
-                        )
-                    {
-                        Some((
-                            -1.0_f64,
-                            (pm.guest_theta + std::f64::consts::PI)
-                                .rem_euclid(std::f64::consts::TAU),
-                        ))
+                        Some((pm.rel_offset, pm.guest_theta))
+                    } else if continuous {
+                        let d_theta = (h_theta - pm.host_theta).rem_euclid(std::f64::consts::TAU);
+                        let (s, c) = d_theta.sin_cos();
+                        let rot_off = Vec2::new(
+                            c * pm.rel_offset.x - s * pm.rel_offset.y,
+                            s * pm.rel_offset.x + c * pm.rel_offset.y,
+                        );
+                        let g_th = (pm.guest_theta + d_theta).rem_euclid(std::f64::consts::TAU);
+                        Some((rot_off, g_th))
                     } else {
                         None
                     };
-                    if let Some((sign, g_theta)) = opt_cfg {
-                        let g_pos = h_center + pm.rel_offset * sign;
+                    if let Some((rot_off, g_theta)) = opt_cfg {
+                        let g_pos = h_center + rot_off;
                         let cand = build_instance(
                             prep,
                             spec_idx,
@@ -495,6 +529,8 @@ fn pack_compact_block_variant(
                 }
                 if let (Some(hi), Some(inst)) = (matched_idx, chosen_guest) {
                     hosts.swap_remove(hi);
+                    // Transitive Russian-doll nesting: if this guest is itself a concave host, expose its cavities!
+                    push_host_slots(spec_idx, inst.world_center, inst.tf.theta, &mut open_pocket_hosts);
                     grid.upsert(placed.len(), inst.aabb);
                     placed.push(inst);
                     continue;
@@ -523,12 +559,18 @@ fn pack_compact_block_variant(
                             &mut grid,
                             &mut cands,
                         ) {
-                            for &g_idx in &guests_of_host[spec_idx] {
-                                open_pocket_hosts[g_idx]
-                                    .push((inst_a.world_center, inst_a.tf.theta));
-                                open_pocket_hosts[g_idx]
-                                    .push((inst_b.world_center, inst_b.tf.theta));
-                            }
+                            push_host_slots(
+                                spec_idx,
+                                inst_a.world_center,
+                                inst_a.tf.theta,
+                                &mut open_pocket_hosts,
+                            );
+                            push_host_slots(
+                                spec_idx,
+                                inst_b.world_center,
+                                inst_b.tf.theta,
+                                &mut open_pocket_hosts,
+                            );
                             grid.upsert(placed.len(), inst_a.aabb);
                             placed.push(inst_a);
                             grid.upsert(placed.len(), inst_b.aabb);
@@ -611,9 +653,12 @@ fn pack_compact_block_variant(
                     } else {
                         None
                     };
-                    for &g_idx in &guests_of_host[spec_idx] {
-                        open_pocket_hosts[g_idx].push((inst.world_center, inst.tf.theta));
-                    }
+                    push_host_slots(
+                        spec_idx,
+                        inst.world_center,
+                        inst.tf.theta,
+                        &mut open_pocket_hosts,
+                    );
                     grid.upsert(placed.len(), inst.aabb);
                     placed.push(inst);
                     continue;
@@ -652,7 +697,12 @@ fn pack_compact_block_variant(
                         Some((inst.world_center, inst.aabb.max_x, true));
                 }
             }
-            open_pocket_hosts[spec_idx].push((inst.world_center, inst.tf.theta));
+            push_host_slots(
+                spec_idx,
+                inst.world_center,
+                inst.tf.theta,
+                &mut open_pocket_hosts,
+            );
         }
         grid.upsert(placed.len(), inst.aabb);
         placed.push(inst);
@@ -903,7 +953,7 @@ fn place_atomic_pair_leftmost(
         let sx = vx + eff_a * comb_w;
         if best_spot
             .as_ref()
-            .map_or(true, |(bx, by, _, _)| (sx, vy) < (*bx, *by))
+            .is_none_or(|(bx, by, _, _)| (sx, vy) < (*bx, *by))
         {
             best_spot = Some((sx, vy, vx, vy));
         }
@@ -1219,7 +1269,7 @@ fn place_leftmost_exact(
             let wall_dist = valid_y0;
             if best_cand
                 .as_ref()
-                .map_or(true, |(bx, bw, _, _, _, _, _, _, _)| (score_x, wall_dist) < (*bx, *bw))
+                .is_none_or(|(bx, bw, _, _, _, _, _, _, _)| (score_x, wall_dist) < (*bx, *bw))
             {
                 best_cand = Some((
                     score_x, wall_dist, proto.clone(), hi_x, valid_y0, off_x, off_y, max_y0,

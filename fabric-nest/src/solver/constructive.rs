@@ -809,10 +809,18 @@ fn build_width_knapsack_order(
         }
     }
 
-    let emit_host_unit = |s_idx: usize,
-                          count: usize,
-                          queues: &mut [VecDeque<usize>],
-                          out: &mut Vec<(usize, usize)>| {
+    fn emit_host_unit_rec(
+        prep: &PreparedProblem,
+        guests_of: &[Vec<usize>],
+        s_idx: usize,
+        count: usize,
+        depth: usize,
+        queues: &mut [VecDeque<usize>],
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
         let mut popped = 0usize;
         for _ in 0..count {
             if let Some(sid) = queues[s_idx].pop_front() {
@@ -822,15 +830,17 @@ fn build_width_knapsack_order(
         }
         if popped > 0 {
             for &g_idx in &guests_of[s_idx] {
-                for _ in 0..popped {
-                    if let Some(gsid) = queues[g_idx].pop_front() {
-                        out.push((g_idx, gsid));
-                    } else {
-                        break;
-                    }
-                }
+                let slots_per_host = prep.pieces[g_idx].pocket_slots.len().max(1);
+                let want = popped * slots_per_host;
+                emit_host_unit_rec(prep, guests_of, g_idx, want, depth + 1, queues, out);
             }
         }
+    }
+    let emit_host_unit = |s_idx: usize,
+                          count: usize,
+                          queues: &mut [VecDeque<usize>],
+                          out: &mut Vec<(usize, usize)>| {
+        emit_host_unit_rec(prep, &guests_of, s_idx, count, 0, queues, out);
     };
 
     let w = prep.problem.width;
@@ -856,12 +866,12 @@ fn build_width_knapsack_order(
     slender_completers
         .sort_by(|&a, &b| prep.pieces[b].area.partial_cmp(&prep.pieces[a].area).unwrap());
     struct_specs.sort_by(|&a, &b| {
-        let ka = if variant % 2 == 0 {
+        let ka = if variant.is_multiple_of(2) {
             protos[a][0].pw * 100.0 + prep.pieces[a].area * 0.02
         } else {
             prep.pieces[a].area
         };
-        let kb = if variant % 2 == 0 {
+        let kb = if variant.is_multiple_of(2) {
             protos[b][0].pw * 100.0 + prep.pieces[b].area * 0.02
         } else {
             prep.pieces[b].area
@@ -950,7 +960,7 @@ fn build_width_knapsack_order(
             let col_score = used_h + (k as f64) * 3.5;
             if best_col
                 .as_ref()
-                .map_or(true, |(bs, _, _)| col_score > *bs)
+                .is_none_or(|(bs, _, _)| col_score > *bs)
             {
                 best_col = Some((col_score, take0, extras));
             }
@@ -976,7 +986,7 @@ fn build_width_knapsack_order(
         }
         col_idx += 1;
 
-        if wave_cols < usize::MAX && (col_idx % wave_cols == 0) {
+        if wave_cols < usize::MAX && col_idx.is_multiple_of(wave_cols) {
             for &fs in &filler_specs {
                 let burst = (prep.problem.pieces[fs].quantity * 4).max(2);
                 for _ in 0..burst {
@@ -1029,7 +1039,22 @@ fn pack_n_single_strategy_len(
                 }
             }
         }
+        let mut nest_depth = vec![0usize; prep.pieces.len()];
+        for s in 0..prep.pieces.len() {
+            let mut d = 0usize;
+            let mut cur = s;
+            while let Some(pm) = &prep.pieces[cur].pocket_mate {
+                d += 1;
+                cur = pm.host_spec;
+                if d > prep.pieces.len() {
+                    break;
+                }
+            }
+            nest_depth[s] = d;
+        }
         v.sort_by(|&(sa, set_a), &(sb, set_b)| {
+            let da = if use_pocket_mates { nest_depth[sa] } else { 0 };
+            let db = if use_pocket_mates { nest_depth[sb] } else { 0 };
             let pa = &prep.pieces[sa];
             let pb = &prep.pieces[sb];
             let key = |p: &crate::solver::PreparedPiece, s_idx: usize, sid: usize| -> f64 {
@@ -1053,8 +1078,8 @@ fn pack_n_single_strategy_len(
             };
             let ka = key(pa, sa, set_a);
             let kb = key(pb, sb, set_b);
-            kb.partial_cmp(&ka)
-                .unwrap()
+            da.cmp(&db)
+                .then_with(|| kb.partial_cmp(&ka).unwrap())
                 .then_with(|| sa.cmp(&sb))
                 .then_with(|| set_a.cmp(&set_b))
         });
@@ -1071,14 +1096,26 @@ fn pack_n_single_strategy_len(
     let mut shifted_buf: Vec<[u64; 4]> = Vec::with_capacity(128);
     // Stores `(anchor_world_pivot, anchor_max_x, anchor_used_partner_theta)`
     let mut open_pair_anchor: Vec<Option<(Vec2, f64, bool)>> = vec![None; prep.pieces.len()];
-    // Indexed per `guest_spec` so multiple distinct guests on one concave host never steal each other's host
-    let mut open_pocket_hosts: Vec<Vec<(Vec2, f64)>> = vec![Vec::new(); prep.pieces.len()];
+    // Indexed per `guest_spec`: `(host_center, host_theta, slot_idx)` so multi-cavity hosts
+    // (stars/combs/U-frames) expose every cavity slot without clobbering other guests.
+    let mut open_pocket_hosts: Vec<Vec<(Vec2, f64, usize)>> = vec![Vec::new(); prep.pieces.len()];
     let mut guests_of_host: Vec<Vec<usize>> = vec![Vec::new(); prep.pieces.len()];
     for (g_idx, g_pp) in prep.pieces.iter().enumerate() {
         if let Some(pm) = &g_pp.pocket_mate {
             guests_of_host[pm.host_spec].push(g_idx);
         }
     }
+    let push_host_slots = |h_spec: usize,
+                           h_center: Vec2,
+                           h_theta: f64,
+                           open_hosts: &mut [Vec<(Vec2, f64, usize)>]| {
+        for &g_idx in &guests_of_host[h_spec] {
+            let n_slots = prep.pieces[g_idx].pocket_slots.len().max(1);
+            for s in 0..n_slots {
+                open_hosts[g_idx].push((h_center, h_theta, s));
+            }
+        }
+    };
     let mut cur_frontier_x = 0.0_f64;
     let mut rem_spec_counts: Vec<usize> = prep
         .problem
@@ -1140,61 +1177,86 @@ fn pack_n_single_strategy_len(
 
         // 0. Asymmetric Pocket-Mate attempt (`Conv(Host) \ Host` cavity nesting)
         if use_pocket_mates {
-            if let Some(pm) = &prep.pieces[spec_idx].pocket_mate {
+            let pp_cur = &prep.pieces[spec_idx];
+            if !pp_cur.pocket_slots.is_empty() || pp_cur.pocket_mate.is_some() {
                 let hosts = &mut open_pocket_hosts[spec_idx];
-                let mut matched = None;
-                for (hi, &(h_center, h_theta)) in hosts.iter().enumerate() {
+                let mut matched: Option<(usize, Option<usize>, PlacedInstance)> = None;
+                for (hi, &(h_center, h_theta, slot_idx)) in hosts.iter().enumerate() {
+                    let pm = if slot_idx < pp_cur.pocket_slots.len() {
+                        &pp_cur.pocket_slots[slot_idx]
+                    } else if let Some(ref p0) = pp_cur.pocket_mate {
+                        p0
+                    } else {
+                        continue;
+                    };
                     let hd0 = (h_theta - pm.host_theta).abs().rem_euclid(std::f64::consts::TAU);
-                    let hd_pi = (h_theta
-                        - (pm.host_theta + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU))
-                    .abs()
-                    .rem_euclid(std::f64::consts::TAU);
                     let cfg = if hd0 < 0.02 || (std::f64::consts::TAU - hd0) < 0.02 {
-                        Some((1.0_f64, pm.guest_theta))
-                    } else if continuous
-                        && (hd_pi < 0.02 || (std::f64::consts::TAU - hd_pi) < 0.02)
-                    {
-                        Some((
-                            -1.0_f64,
-                            (pm.guest_theta + std::f64::consts::PI)
-                                .rem_euclid(std::f64::consts::TAU),
-                        ))
+                        Some((pm.rel_offset, pm.guest_theta))
+                    } else if continuous {
+                        let d_theta = (h_theta - pm.host_theta).rem_euclid(std::f64::consts::TAU);
+                        let (s, c) = d_theta.sin_cos();
+                        let rot_off = Vec2::new(
+                            c * pm.rel_offset.x - s * pm.rel_offset.y,
+                            s * pm.rel_offset.x + c * pm.rel_offset.y,
+                        );
+                        let g_th = (pm.guest_theta + d_theta).rem_euclid(std::f64::consts::TAU);
+                        Some((rot_off, g_th))
                     } else {
                         None
                     };
-                    if let Some((sign, g_theta)) = cfg {
-                        if let Some(g_r_idx) = rot_list.iter().position(|rp| {
+                    if let Some((rot_off, g_theta)) = cfg {
+                        let target_piv = h_center + rot_off;
+                        let g_r_opt = rot_list.iter().position(|rp| {
                             let gd = (rp.theta - g_theta).abs().rem_euclid(std::f64::consts::TAU);
                             gd < 0.025 || (std::f64::consts::TAU - gd) < 0.025
-                        }) {
-                            let rp = &rot_list[g_r_idx];
-                            let target_piv = h_center + pm.rel_offset * sign;
-                            let test = translate_instance(&rp.proto, set_id, target_piv);
-                            if is_valid_placement_len(
-                                &test,
-                                &placed,
-                                &mut grid,
-                                &mut cands,
+                        });
+                        let test = if let Some(g_r_idx) = g_r_opt {
+                            translate_instance(&rot_list[g_r_idx].proto, set_id, target_piv)
+                        } else {
+                            build_instance(
                                 prep,
-                                l,
-                                margin,
-                                STAGE1_SAFE_GAP,
-                            ) {
-                                matched = Some((hi, g_r_idx, test));
-                                break;
-                            }
+                                spec_idx,
+                                set_id,
+                                RigidTransform::around_pivot(g_theta, pp_cur.pivot, target_piv),
+                            )
+                        };
+                        if is_valid_placement_len(
+                            &test,
+                            &placed,
+                            &mut grid,
+                            &mut cands,
+                            prep,
+                            l,
+                            margin,
+                            STAGE1_SAFE_GAP,
+                        ) {
+                            matched = Some((hi, g_r_opt, test));
+                            break;
                         }
                     }
                 }
-                if let Some((hi, g_r_idx, chosen)) = matched {
+                if let Some((hi, g_r_opt, chosen)) = matched {
                     hosts.swap_remove(hi);
-                    commit_constructive_piece(
-                        &rot_list[g_r_idx],
-                        chosen,
-                        &mut sheet,
-                        &mut grid,
-                        &mut placed,
+                    // Transitive Russian-doll nesting: if this guest is also a concave host, expose its cavities!
+                    push_host_slots(
+                        spec_idx,
+                        chosen.world_center,
+                        chosen.tf.theta,
+                        &mut open_pocket_hosts,
                     );
+                    cur_frontier_x = cur_frontier_x.max(chosen.aabb.max_x);
+                    if let Some(g_r_idx) = g_r_opt {
+                        commit_constructive_piece(
+                            &rot_list[g_r_idx],
+                            chosen,
+                            &mut sheet,
+                            &mut grid,
+                            &mut placed,
+                        );
+                    } else {
+                        grid.upsert(placed.len(), chosen.aabb);
+                        placed.push(chosen);
+                    }
                     continue;
                 }
             }
@@ -1507,7 +1569,7 @@ fn pack_n_single_strategy_len(
                                 let wy = if flip_y { (max_y0 - vy).abs() } else { vy };
                                 if best_pair_spot
                                     .as_ref()
-                                    .map_or(true, |(bx, by, _, _)| (sx, wy) < (*bx, *by))
+                                    .is_none_or(|(bx, by, _, _)| (sx, wy) < (*bx, *by))
                                 {
                                     best_pair_spot = Some((sx, wy, vx, vy));
                                 }
@@ -1580,12 +1642,18 @@ fn pack_n_single_strategy_len(
                                             Some((r_a, inst_a, r_b, inst_b));
                                     } else {
                                         if use_pocket_mates {
-                                            for &g_idx in &guests_of_host[spec_idx] {
-                                                open_pocket_hosts[g_idx]
-                                                    .push((inst_a.world_center, rp_a.theta));
-                                                open_pocket_hosts[g_idx]
-                                                    .push((inst_b.world_center, rp_b.theta));
-                                            }
+                                            push_host_slots(
+                                                spec_idx,
+                                                inst_a.world_center,
+                                                rp_a.theta,
+                                                &mut open_pocket_hosts,
+                                            );
+                                            push_host_slots(
+                                                spec_idx,
+                                                inst_b.world_center,
+                                                rp_b.theta,
+                                                &mut open_pocket_hosts,
+                                            );
                                         }
                                         cur_frontier_x = cur_frontier_x.max(pair_mx);
                                         commit_constructive_piece(
@@ -1707,10 +1775,12 @@ fn pack_n_single_strategy_len(
                                 None
                             };
                             if use_pocket_mates {
-                                for &g_idx in &guests_of_host[spec_idx] {
-                                    open_pocket_hosts[g_idx]
-                                        .push((chosen.world_center, rot_list[best_r_idx].theta));
-                                }
+                                push_host_slots(
+                                    spec_idx,
+                                    chosen.world_center,
+                                    rot_list[best_r_idx].theta,
+                                    &mut open_pocket_hosts,
+                                );
                             }
                             cur_frontier_x = cur_frontier_x.max(chosen_mx);
                             commit_constructive_piece(
@@ -1826,7 +1896,7 @@ fn pack_n_single_strategy_len(
                             if cross < -1e-2 {
                                 let h_span = (cur.x - prev.x).abs() + (next.x - cur.x).abs();
                                 if h_span > 35.0
-                                    && best_shelf.as_ref().map_or(true, |(bs, _)| h_span > *bs)
+                                    && best_shelf.as_ref().is_none_or(|(bs, _)| h_span > *bs)
                                 {
                                     best_shelf = Some((h_span, cur.y));
                                 }
@@ -2067,7 +2137,7 @@ fn pack_n_single_strategy_len(
                 let wall_y = if flip_y { (max_y0 - vy).abs() } else { vy };
                 if best_cand
                     .as_ref()
-                    .map_or(true, |(bx, by, _, _, _, _)| (score_x, wall_y) < (*bx, *by))
+                    .is_none_or(|(bx, by, _, _, _, _)| (score_x, wall_y) < (*bx, *by))
                 {
                     best_cand = Some((score_x, wall_y, r_idx, vx, vy, max_y0));
                 }
@@ -2167,7 +2237,7 @@ fn pack_n_single_strategy_len(
                             let wall_y = if flip_y { (max_y0 - y0_est).abs() } else { y0_est };
                             if best_cand
                                 .as_ref()
-                                .map_or(true, |(bx, by, _, _, _, _)| (score_x, wall_y) < (*bx, *by))
+                                .is_none_or(|(bx, by, _, _, _, _)| (score_x, wall_y) < (*bx, *by))
                             {
                                 best_cand = Some((score_x, wall_y, r_idx, x0_est, y0_est, max_y0));
                             }
@@ -2215,7 +2285,7 @@ fn pack_n_single_strategy_len(
                 };
                 if best
                     .as_ref()
-                    .map_or(true, |(bx, by, _, _)| (score_x, wall_y) < (*bx, *by))
+                    .is_none_or(|(bx, by, _, _)| (score_x, wall_y) < (*bx, *by))
                 {
                     best = Some((final_inst.aabb.max_x, wall_y, r_idx, final_inst));
                 }
@@ -2233,10 +2303,18 @@ fn pack_n_single_strategy_len(
                 let rp_a = &rot_list[r_a];
                 let rp_b = &rot_list[r_b];
                 if use_pocket_mates {
-                    for &g_idx in &guests_of_host[spec_idx] {
-                        open_pocket_hosts[g_idx].push((inst_a.world_center, rp_a.theta));
-                        open_pocket_hosts[g_idx].push((inst_b.world_center, rp_b.theta));
-                    }
+                    push_host_slots(
+                        spec_idx,
+                        inst_a.world_center,
+                        rp_a.theta,
+                        &mut open_pocket_hosts,
+                    );
+                    push_host_slots(
+                        spec_idx,
+                        inst_b.world_center,
+                        rp_b.theta,
+                        &mut open_pocket_hosts,
+                    );
                 }
                 cur_frontier_x = cur_frontier_x.max(pair_mx);
                 commit_constructive_piece(rp_a, inst_a, &mut sheet, &mut grid, &mut placed);
@@ -2268,9 +2346,12 @@ fn pack_n_single_strategy_len(
             }
         }
         if use_pocket_mates {
-            for &g_idx in &guests_of_host[spec_idx] {
-                open_pocket_hosts[g_idx].push((chosen.world_center, rot_list[best_r_idx].theta));
-            }
+            push_host_slots(
+                spec_idx,
+                chosen.world_center,
+                rot_list[best_r_idx].theta,
+                &mut open_pocket_hosts,
+            );
         }
         cur_frontier_x = cur_frontier_x.max(chosen_mx);
 

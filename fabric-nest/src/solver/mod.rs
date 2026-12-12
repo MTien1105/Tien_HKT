@@ -27,7 +27,7 @@ use crate::geom::{clean_collinear, polygon_centroid, Aabb, RigidTransform, Vec2}
 use crate::model::{Placement, Problem, RotationPolicy, Shape, Solution};
 use crate::solver::pair::{
     compute_candidate_angles, discover_hetero_mate, discover_pair_pocket_mate,
-    discover_pocket_mate, discover_self_pairs, PocketMateTemplate, SelfPairTemplate,
+    discover_pocket_mates, discover_self_pairs, PocketMateTemplate, SelfPairTemplate,
 };
 use crate::verifier::verify_solution;
 
@@ -74,6 +74,9 @@ pub struct PreparedPiece {
     pub candidate_angles: Vec<f64>,
     pub self_pair: Option<SelfPairTemplate>,
     pub pocket_mate: Option<PocketMateTemplate>,
+    /// Multi-cavity pocket slots on the same host (e.g. 2+ circles in a star's valleys).
+    /// When non-empty, `pocket_slots[0]` matches `pocket_mate`.
+    pub pocket_slots: Vec<PocketMateTemplate>,
 }
 
 pub struct PreparedProblem {
@@ -121,6 +124,7 @@ impl PreparedProblem {
                         candidate_angles,
                         self_pair: None,
                         pocket_mate: None,
+                        pocket_slots: Vec::new(),
                     },
                     Shape::Polygon { vertices } => {
                         let clean_poly = clean_collinear(vertices, 1e-8);
@@ -130,7 +134,7 @@ impl PreparedProblem {
                             .map(|v| v.dist(pivot))
                             .fold(1.0_f64, f64::max);
                         let triangles = triangulate_polygon(&clean_poly);
-                        let tri_aabbs = triangles
+                        let tri_aabbs: Vec<Aabb> = triangles
                             .iter()
                             .map(|t| Aabb {
                                 min_x: t[0].x.min(t[1].x).min(t[2].x),
@@ -171,22 +175,33 @@ impl PreparedProblem {
                             candidate_angles,
                             self_pair,
                             pocket_mate: None,
+                            pocket_slots: Vec::new(),
                         }
                     }
                 }
             })
             .collect::<Vec<_>>();
 
-        // Discover asymmetric pocket mates (`Conv(Host) \ Host`) for smaller pieces, largest guest first.
-        // Large concave hosts (>= 18,000 mm^2) get 2 independent pocket slots checked for mutual clearance.
+        // Discover asymmetric pocket mates (`Conv(Host) \ Host`) for pieces fitting inside concave cavities,
+        // supporting multi-cavity hosts (stars/combs/U-frames), solid inserts larger than thin frames
+        // (e.g. solid rect inside U-frame), and acyclic multi-level Russian-doll nesting (`CORE -> C_MID -> C_OUTER`).
         let mut pieces = pieces;
         let mut host_slots: Vec<usize> = problem
             .pieces
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                if pieces[i].area >= 18_000.0 && !pieces[i].clean_poly.is_empty() {
-                    p.quantity * 2
+                if !pieces[i].clean_poly.is_empty() {
+                    let hull = crate::geom::offset::convex_hull(&pieces[i].clean_poly);
+                    let ha = crate::geom::polygon_area(&hull);
+                    let solidity = if ha > 1e-6 { pieces[i].area / ha } else { 1.0 };
+                    if solidity < 0.72 {
+                        p.quantity * 4
+                    } else if pieces[i].area >= 18_000.0 {
+                        p.quantity * 2
+                    } else {
+                        p.quantity
+                    }
                 } else {
                     p.quantity
                 }
@@ -195,17 +210,38 @@ impl PreparedProblem {
         let mut host_claimed: Vec<Vec<(f64, Vec2, f64)>> = vec![Vec::new(); pieces.len()];
         let mut guest_order: Vec<usize> = (0..pieces.len()).collect();
         guest_order.sort_by(|&a, &b| pieces[b].area.partial_cmp(&pieces[a].area).unwrap());
+        let creates_cycle = |h_idx: usize, g_idx: usize, pcs: &[PreparedPiece]| -> bool {
+            let mut cur = h_idx;
+            for _ in 0..pcs.len() {
+                if cur == g_idx {
+                    return true;
+                }
+                if let Some(pm) = &pcs[cur].pocket_mate {
+                    cur = pm.host_spec;
+                } else {
+                    return false;
+                }
+            }
+            true
+        };
         for &g_idx in &guest_order {
             if Instant::now() >= prep_deadline {
                 break;
             }
             let g_rad = pieces[g_idx].bounding_radius;
-            let mut best_pm: Option<PocketMateTemplate> = None;
+            let mut best_pms: (f64, Vec<PocketMateTemplate>) = (0.0, Vec::new());
             for h_idx in 0..pieces.len() {
-                if h_idx == g_idx || host_slots[h_idx] == 0 || pieces[h_idx].clean_poly.is_empty() {
+                if h_idx == g_idx
+                    || host_slots[h_idx] == 0
+                    || pieces[h_idx].clean_poly.is_empty()
+                    || creates_cycle(h_idx, g_idx, &pieces)
+                {
                     continue;
                 }
-                let cand_pm = discover_pocket_mate(
+                let h_qty = problem.pieces[h_idx].quantity.max(1);
+                let g_qty = problem.pieces[g_idx].quantity.max(1);
+                let want_slots = g_qty.div_ceil(h_qty).clamp(1, 4);
+                let mut cand_slots = discover_pocket_mates(
                     h_idx,
                     &pieces[h_idx].clean_poly,
                     pieces[h_idx].area,
@@ -217,47 +253,57 @@ impl PreparedProblem {
                     pieces[g_idx].area,
                     pieces[g_idx].pivot,
                     &pieces[g_idx].candidate_angles,
+                    want_slots,
                     STAGE1_SAFE_GAP,
                     prep_deadline,
-                )
-                .or_else(|| {
-                    let sp = pieces[h_idx].self_pair.as_ref()?;
-                    if host_slots[h_idx] < 2 && n_max_strict < 2 {
-                        return None;
+                );
+                if cand_slots.is_empty() {
+                    if let Some(sp) = pieces[h_idx].self_pair.as_ref() {
+                        if host_slots[h_idx] >= 2 || n_max_strict >= 2 {
+                            if let Some(pm) = discover_pair_pocket_mate(
+                                h_idx,
+                                &pieces[h_idx].clean_poly,
+                                pieces[h_idx].pivot,
+                                sp,
+                                g_idx,
+                                &problem.pieces[g_idx].shape,
+                                &pieces[g_idx].clean_poly,
+                                pieces[g_idx].area,
+                                pieces[g_idx].pivot,
+                                &pieces[g_idx].candidate_angles,
+                                STAGE1_SAFE_GAP,
+                                prep_deadline,
+                            ) {
+                                cand_slots.push(pm);
+                            }
+                        }
                     }
-                    discover_pair_pocket_mate(
-                        h_idx,
-                        &pieces[h_idx].clean_poly,
-                        pieces[h_idx].pivot,
-                        sp,
-                        g_idx,
-                        &problem.pieces[g_idx].shape,
-                        &pieces[g_idx].clean_poly,
-                        pieces[g_idx].area,
-                        pieces[g_idx].pivot,
-                        &pieces[g_idx].candidate_angles,
-                        STAGE1_SAFE_GAP,
-                        prep_deadline,
-                    )
-                });
-                if let Some(pm) = cand_pm {
-                    let clashes_claimed = host_claimed[h_idx].iter().any(|&(cth, coff, crad)| {
+                }
+                // Filter out any slot clashing with already-claimed guests on this host
+                cand_slots.retain(|pm| {
+                    !host_claimed[h_idx].iter().any(|&(cth, coff, crad)| {
                         let dth = (cth - pm.host_theta).abs().rem_euclid(std::f64::consts::TAU);
                         let same_th = dth < 0.03 || (std::f64::consts::TAU - dth) < 0.03;
-                        same_th && coff.dist(pm.rel_offset) < crad + g_rad + STAGE1_SAFE_GAP
-                    });
-                    if !clashes_claimed
-                        && best_pm.as_ref().map_or(true, |b| pm.saved_area > b.saved_area)
-                    {
-                        best_pm = Some(pm);
+                        same_th && coff.dist(pm.rel_offset) < (crad + g_rad) * 0.72 + STAGE1_SAFE_GAP
+                    })
+                });
+                if !cand_slots.is_empty() {
+                    let total_saved: f64 = cand_slots.iter().map(|pm| pm.saved_area).sum();
+                    if total_saved > best_pms.0 {
+                        best_pms = (total_saved, cand_slots);
                     }
                 }
             }
-            if let Some(pm) = best_pm {
-                let consume = problem.pieces[g_idx].quantity.min(host_slots[pm.host_spec]);
-                host_slots[pm.host_spec] = host_slots[pm.host_spec].saturating_sub(consume);
-                host_claimed[pm.host_spec].push((pm.host_theta, pm.rel_offset, g_rad));
-                pieces[g_idx].pocket_mate = Some(pm);
+            if !best_pms.1.is_empty() {
+                let slots = best_pms.1;
+                let h_spec = slots[0].host_spec;
+                let consume = problem.pieces[g_idx].quantity.min(host_slots[h_spec]);
+                host_slots[h_spec] = host_slots[h_spec].saturating_sub(consume);
+                for pm in &slots {
+                    host_claimed[h_spec].push((pm.host_theta, pm.rel_offset, g_rad));
+                }
+                pieces[g_idx].pocket_mate = Some(slots[0].clone());
+                pieces[g_idx].pocket_slots = slots;
             }
         }
 
@@ -311,7 +357,7 @@ impl PreparedProblem {
                     STAGE1_SAFE_GAP,
                     prep_deadline,
                 ) {
-                    if best_hm.as_ref().map_or(true, |b| hm.saved_area > b.saved_area) {
+                    if best_hm.as_ref().is_none_or(|b| hm.saved_area > b.saved_area) {
                         best_hm = Some(hm);
                     }
                 }
@@ -320,6 +366,7 @@ impl PreparedProblem {
                 let consume = problem.pieces[g_idx].quantity.min(host_slots[hm.host_spec]);
                 host_slots[hm.host_spec] = host_slots[hm.host_spec].saturating_sub(consume);
                 guest_used[g_idx] = true;
+                pieces[g_idx].pocket_slots = vec![hm.clone()];
                 pieces[g_idx].pocket_mate = Some(hm);
             }
         }
@@ -602,9 +649,6 @@ pub fn instances_violate_gap(
     if a.world_poles.violates_gap(&b.world_poles, min_gap) {
         return true;
     }
-    if min_gap <= 1.001 && outer_surrogates_disjoint(a, b, prep) {
-        return false;
-    }
     exact_instances_dist_upto(a, b, prep, min_gap) < min_gap
 }
 
@@ -639,9 +683,9 @@ pub(crate) fn layout_used_max_x(instances: &[PlacedInstance]) -> f64 {
 /// Full end-to-end two-stage solver with mandatory Exact Vector Verifier gate before returning.
 pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     let start = Instant::now();
-    // Guard the official 120s hard exam cutoff so final verification + JSON output never overrun 120s
-    let safe_secs = if cfg.time_limit_secs > 115.0 && cfg.time_limit_secs <= 120.5 {
-        115.0
+    // Guard the official 120s hard exam cutoff (< 110s soft cap) so final verification + JSON output never overrun 120s
+    let safe_secs = if cfg.time_limit_secs > 109.0 && cfg.time_limit_secs <= 120.5 {
+        109.0
     } else {
         cfg.time_limit_secs.max(0.2)
     };
@@ -669,7 +713,7 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
 
     // --- STAGE 1A + 1C: Parallel Periodic Strip Tiling + Type-Homogeneous Lattice Band Nesting ---
     let now_after_prep = Instant::now();
-    let tiling_cap = Duration::from_secs_f64((safe_secs * 0.25).clamp(0.35, 2.8));
+    let tiling_cap = Duration::from_secs_f64((safe_secs * 0.25).clamp(0.35, 3.8));
     let tiling_deadline = (now_after_prep + tiling_cap).min(deadline);
     let (tiling_candidates, (lattice_cells, lattice_cand)) = rayon::join(
         || {
@@ -700,6 +744,13 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         if n_cand > best_n || (n_cand == best_n && cand_max_x + 1e-3 < best_used_max_x) {
             let sol = instances_to_solution(&prep, &cand);
             let rep = verify_solution(problem, &sol);
+            if !rep.valid && std::env::var_os("FABRIC_NEST_TRACE").is_some() {
+                eprintln!(
+                    "[trace] stage1 REJECTED n={} err={:?}",
+                    n_cand,
+                    rep.errors.first()
+                );
+            }
             if rep.valid
                 && (rep.n > best_n || (rep.n == best_n && cand_max_x + 1e-3 < best_used_max_x))
             {
@@ -707,14 +758,43 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                 best_used_max_x = cand_max_x;
                 best_sol = sol;
                 best_insts = cand;
+            } else if !rep.valid {
+                // Repair instead of Reject: try short local Sparrow repair (350 ms) on near-valid Stage 1 layouts
+                if let Some((rep_insts, rep_sol)) = sparrow::repair_near_valid_layout(
+                    &prep,
+                    &cand,
+                    n_cand,
+                    Duration::from_millis(350),
+                    deadline,
+                ) {
+                    let rep_max_x = layout_used_max_x(&rep_insts);
+                    if n_cand > best_n
+                        || (n_cand == best_n && rep_max_x + 1e-3 < best_used_max_x)
+                    {
+                        if std::env::var_os("FABRIC_NEST_TRACE").is_some() {
+                            eprintln!(
+                                "[trace] stage1 REPAIRED n={} used_max_x={:.1}",
+                                n_cand, rep_max_x
+                            );
+                        }
+                        best_n = n_cand;
+                        best_used_max_x = rep_max_x;
+                        best_sol = rep_sol;
+                        best_insts = rep_insts;
+                    }
+                }
             }
         }
     }
 
-    // --- STAGE 1B: Parallel Global Multi-Set Constructive Packing (guaranteed fresh 0.65..3.2s budget) ---
+    // --- STAGE 1B: Parallel Global Multi-Set Constructive Packing ---
     let now_after_tiling = Instant::now();
     if best_n < prep.n_max_strict && now_after_tiling + Duration::from_millis(120) < deadline {
-        let s1b_cap = Duration::from_secs_f64((safe_secs * 0.34).clamp(0.65, 4.2));
+        let s1b_cap = if best_n >= 3 && safe_secs >= 8.0 {
+            Duration::from_secs_f64((safe_secs * 0.18).clamp(0.85, 2.6))
+        } else {
+            Duration::from_secs_f64((safe_secs * 0.34).clamp(0.65, 4.2))
+        };
         let s1_deadline = (now_after_tiling + s1b_cap).min(deadline);
         let s1b_floor = best_n.saturating_sub(1);
         let probe_floor = if best_n > 0

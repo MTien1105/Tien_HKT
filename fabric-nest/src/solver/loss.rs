@@ -117,6 +117,12 @@ pub fn raw_pair_loss(a: &PlacedInstance, b: &PlacedInstance, prep: &PreparedProb
     if pole_pen == 0.0 && outer_surrogates_disjoint(a, b, prep) {
         return 0.0;
     }
+    // Fast-path: if strictly interior inscribed poles already overlap (gap = 0.0),
+    // then `exact_instances_dist == 0.0` is 100% mathematically guaranteed — skip O(V^2) edge distance!
+    if pole_pen > 0.0 && a.world_poles.violates_gap(&b.world_poles, 0.0) {
+        let geom_pen = geometric_overlap_depth(a, b, prep);
+        return STAGE2_SAFE_GAP + 0.45 * pole_pen + geom_pen;
+    }
 
     let d = exact_instances_dist_upto(a, b, prep, STAGE2_SAFE_GAP);
     if d >= STAGE2_SAFE_GAP {
@@ -171,7 +177,7 @@ fn geometric_overlap_depth(a: &PlacedInstance, b: &PlacedInstance, prep: &Prepar
             }
 
             // Local-space AABB pre-pruning + stack-chunked exact triangle SAT:
-            // skips ~80% of vertex transforms while returning the exact same SAT sum.
+            // skips ~80% of vertex transforms while preserving exact concave pocket gradients.
             let local_inter_b = b.tf.inverse_aabb(inter);
             let tris_a = &prep.pieces[a.spec_idx].triangles;
             let boxes_a = &prep.pieces[a.spec_idx].tri_aabbs;
