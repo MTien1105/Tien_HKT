@@ -22,6 +22,7 @@
 /out_range/
 /out_shard1/
 /output_kaggle/
+/output_web/
 
 # Local knowledge graph cache & machine paths
 /graphify-out/

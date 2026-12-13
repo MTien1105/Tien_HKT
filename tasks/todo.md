@@ -352,7 +352,7 @@ Xem tài liệu kiến trúc tổng thể tại [tasks/plan.md](file:///e:/Hacka
 **Mô tả:** Chạy phân tán 1000 file `train/` trên cả 4 máy (mỗi máy 250 file) bằng `tools/benchmark.py --shard`. Phân tích các test có tỉ lệ lấp đầy thấp nhất hoặc thời gian chạy cao nhất để tinh chỉnh trọng số GLS, bước thu hẹp Strip-Shrink và ngưỡng Adaptive Stagnation. Chạy đo nhiệt độ, xung nhịp ổn định và tinh chỉnh `--threads` (thử 16, 18, 20 luồng) trực tiếp trên máy thi chủ đạo **i7-13650HX** (biên dịch bằng `-C target-cpu=native` trên chính máy i7).
 
 **Tiêu chí nghiệm thu:**
-- [ ] Hoàn thành chạy toàn bộ 1000/1000 file `train/` và 50/50 `stress_tests/` với tỷ lệ hợp lệ **100%** (0 file lỗi, 0 file timeout $> 115$ giây).
+- [x] Hoàn thành chạy toàn bộ 1000/1000 file `train/` và 52/52 `stress_tests/` với tỷ lệ hợp lệ **100%** (0 file lỗi, 0 file timeout $> 115$ giây) qua Kaggle (V6) và GitHub Actions 20 shard (V7).
 - [ ] Có báo cáo đo định lượng trên máy thi chủ đạo **i7-13650HX** (tổng $WA$, tổng thời gian chạy, `--threads` tối ưu, nhiệt độ/xung nhịp ổn định).
 
 **Kiểm chứng:**
@@ -647,3 +647,44 @@ Xem tài liệu kiến trúc tổng thể tại [tasks/plan.md](file:///e:/Hacka
 - [x] Vượt mốc 80% hiệu suất trung bình trên bộ chuẩn 8 file `ab_in/` (`80,10%`, `165` bộ, `8/8` hợp lệ).
 - [x] Không hồi quy trên 52 `stress_tests/` (`1.645` bộ, `52/52` hợp lệ), `34/34` unit test xanh, 0 cảnh báo.
 - [x] Repo public `TBL251/Hackathon` sạch lịch sử và đặt `develop` làm nhánh mặc định.
+
+---
+
+## Giai đoạn 8: Nâng cấp V6 -> V7, Cloud CI 20 Shard và Kiểm toán 1.000 test
+
+### Task 25: Benchmark toàn tập 1.000 test bản V6 trên Kaggle và kiểm toán ảnh layout
+
+**Mô tả:** Chạy toàn bộ 1.000 file `train/` ở mốc thi 105 giây/test trên 5 notebook Kaggle song song (bản V6), tổng hợp `n`, `WA`, tỉ lệ dùng vải và phân tích trực quan nguyên nhân vải thừa trên toàn bộ 1.000 kết quả.
+
+**Tiêu chí nghiệm thu:**
+- [x] `1.000/1.000` hợp lệ, `total_n = 17.927` bộ, trung bình `77,19%`, `total_WA = 2.053,10 m²`.
+- [x] Xác định chính xác 5 nhóm lãng phí chính của V6 (`153` test rơi về `periodic_set_strip`, khe trên biên, cung tròn cong, lệch độ dốc băng và đuôi cột nguyên).
+
+### Task 26: Triển khai đột phá V7 và thiết lập GitHub Actions CI + Ma trận 20 Shard
+
+**Mô tả:** Triển khai V7 trên `mod.rs`, `lattice.rs`, `constructive.rs`, `sparrow.rs` (tách `Stage 1C` không tranh chấp, ô không trượt ngang, khóa góc bậc hàng, giữ ô trực giao 90° trong top-8, tách 2 làn ngang theo mật độ đặc 2D, trượt khít theo hàng, đảo đáy/nóc, xoay 90° đuôi băng với 20 biến thể và `Compress` chia thời gian) kèm workflow `.github/workflows/ci_and_benchmark.yml` và `tools/kaggle_sharded_run.sh`.
+
+**Tiêu chí nghiệm thu:**
+- [x] `41/41` unit test xanh (`0` cảnh báo) và `52/52` `stress_tests/` đạt `1.648` bộ trên GitHub Actions.
+- [x] Bộ đối chứng 25 file yếu ở mốc 30s (V7) vượt trội so với 105s (V6): `518` bộ (`78,89%`) so với `486` bộ (`73,81%`, `+32` bộ / `+5,08%`).
+
+### Task 27: Chạy toàn tập 1.000 test bản V7 trên Cloud CI và giải phẫu 19,90% vải thừa còn lại
+
+**Mô tả:** Chạy ma trận 20 shard song song (`--time-limit 105 --seed 42`) trên GitHub Actions cho trọn 1.000 file `train/` (run `49052732827`, ~1 giờ 11 phút, không dùng CPU máy cá nhân), đối chiếu từng file với V6 và phân tích hình học + soi trực tiếp 22 ảnh layout của 7 nhóm điển hình.
+
+**Tiêu chí nghiệm thu:**
+- [x] `1.000/1.000` hợp lệ, `total_n = 18.638` bộ (`+711` bộ so với V6: `549` thắng, `432` hòa, `19` thua).
+- [x] Hiệu suất trung bình đạt `80,10%` (`+2,91%`), trung vị `80,15%`, P90 `84,62%`, đỉnh `89,47%` (`set_000707`, 36 bộ), `517/1.000` test đạt `>= 80%`, `80/1.000` đạt `>= 85%`, giảm `262,53 m²` tổng vải thừa (`-12,8%`).
+- [x] Hoàn tất giải phẫu 5 thành phần vải thừa còn lại (`1,28%` khe dao 1 mm, `11,52%` khe khí giữa hàng eo thắt, `3,23%` hốc lớn nội bộ, `2,02%` đuôi phải, `1,85%` mép biên) làm đầu vào trực tiếp cho V8.
+
+---
+
+## Giai đoạn 9: Kế hoạch V8 (Mục tiêu 83% đến 85,5% trung bình trên 1.000 test)
+
+### Task 28: Năm hạng mục đột phá V8 từ kết quả kiểm toán ảnh V7
+
+- [ ] Chèn mảnh nhỏ đồng bộ vào hốc bầu dục trong ô mạng cơ sở (co-tiling đa loại) cho nhóm mảnh eo thắt.
+- [ ] Chế độ đóng siêu khối hỗn hợp cho nhóm ít bộ, nhiều loại (`n <= 9`, `>= 12` loại, hiện 97 test ở mức 75,54%).
+- [ ] Xếp gói 1 bộ hỗn hợp vào khung chữ nhật đuôi phải cho nhóm dư `>= 0,7x` diện tích 1 bộ (`44` test dư `>= 1,0x`).
+- [ ] Ràng buộc khớp độ dốc giữa hai băng kề nhau kết hợp hành lang nóc liên tục cho mảnh dải hẹp.
+- [ ] Giữ song song một nhánh ứng viên thuần trực giao (`0°/90°`, không nghiêng) để khắc phục 19 ca thua V6.

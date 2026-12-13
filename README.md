@@ -14,6 +14,8 @@ Cho tấm vải chữ nhật $L = 6000\text{ mm}$, $W = 1500\text{ mm}$ và mộ
 
 ```text
 Hackathon/
+├── .github/workflows/
+│   └── ci_and_benchmark.yml       # Cloud CI miễn phí + chạy ma trận 20 shard song song 1.000 test trên GitHub Actions
 ├── Dockerfile                     # Multi-stage Docker build (Rust release + Python 3 tools)
 ├── docker-compose.yml             # Chạy ngay solver hoặc benchmark offline (network_mode: none)
 ├── train/                         # 1.000 bộ dữ liệu rập quần huấn luyện (set_000000..set_000999.json)
@@ -21,10 +23,11 @@ Hackathon/
 ├── tools/
 │   ├── gen_stress_tests.py        # Sinh và tự kiểm tra hình học 52 bộ stress_tests/
 │   ├── render_svg.py              # Xuất sơ đồ cắt ra ảnh SVG (tự đảo trục y, gốc (0,0) ở dưới-trái)
-│   └── benchmark.py               # Đo hàng loạt, hỗ trợ chia shard 4 máy (--shard k/4) và xuất CSV
+│   ├── benchmark.py               # Đo hàng loạt, hỗ trợ chia shard (--shard k/N) và xuất CSV
+│   └── kaggle_sharded_run.sh      # Script dự phòng chạy chia phần trên Kaggle CPU
 ├── tasks/
-│   ├── plan.md                    # Kiến trúc kỹ thuật tổng thể
-│   └── todo.md                    # Lộ trình 24 task và kết quả nghiệm thu V1 -> V5
+│   ├── plan.md                    # Kiến trúc kỹ thuật tổng thể và lộ trình V1 -> V8
+│   └── todo.md                    # Danh sách task và kết quả nghiệm thu V1 -> V7
 └── fabric-nest/                   # Mã nguồn Rust chính
     ├── Cargo.toml
     ├── .cargo/config.toml         # Bật -C target-cpu=native
@@ -117,7 +120,7 @@ cargo --version
 ```powershell
 cd fabric-nest
 
-# Chạy toàn bộ 34 unit test ở chế độ tối ưu release
+# Chạy toàn bộ 41 unit test ở chế độ tối ưu release
 cargo test --release --offline
 
 # Biên dịch file thực thi tại fabric-nest\target\release\fabric-nest.exe
@@ -172,7 +175,7 @@ python tools\benchmark.py --input-dir train --out-dir out_shard1 --shard 1/4 --t
 
 ---
 
-## Kiến trúc thuật toán và kết quả thực nghiệm V1 -> V5
+## Kiến trúc thuật toán và kết quả thực nghiệm V1 -> V7
 
 ### Các thành phần cốt lõi
 1. **Cận trên toán học an toàn cho đa giác lõm ($n_{\max}^{\text{strict}}$):** 71,9% mảnh rập trong `train/` là đa giác lõm với cạnh cong ngắn tới `0.056 mm`. Thay vì dùng công thức Steiner toàn chu vi (dễ tính thừa diện tích ở khe lõm gây cắt mất nghiệm hợp lệ), `offset.rs` tính cận dưới diện tích mở rộng Minkowski bán kính $r = (1 - \varepsilon)/2 = 0{,}4999995\text{ mm}$ qua các cạnh thuộc bao lồi $\text{Conv}(P)$, đảm bảo dừng ngay khi chạm tối ưu lý thuyết mà không bao giờ cắt nhầm nghiệm.
@@ -219,16 +222,39 @@ Thay vì ép các mảnh khác hình dạng trong cùng một bộ nằm cạnh 
 
 Chi tiết 8 file `ab_in/` ở bản V5 (`--time-limit 30`, `--seed 42`): `set_000000` đạt `32` (`89,22%`), `set_000004` đạt `14` (`80,79%`), `set_000012` đạt `23` (`79,01%`), `set_000020` đạt `34` (`80,01%`), `set_000028` đạt `18` (`78,57%`), `set_000036` đạt `23` (`79,60%`), `set_000048` đạt `7` (`68,57%`), `set_000052` đạt `14` (`85,00%`). Tăng 20 bộ và giảm `31,3%` tổng diện tích vải thừa so với V4 (0 file giảm).
 
+### Bản V6 và V7: Vượt mốc 80% trên toàn tập 1.000 test (`train/`) và chạy 100% Cloud CI
+
+Từ phân tích trực quan trên 1.000 test bản V6 (chạy Kaggle 105 giây/test, đạt `17.927` bộ và `77,19%`), bản V7 triển khai loạt nâng cấp trực tiếp trên toàn bộ đường ống xếp dải mạng tinh thể:
+- Tách riêng pha tính ô cơ sở `Stage 1C` không tranh chấp luồng trước `Stage 1A` trong [mod.rs](fabric-nest/src/solver/mod.rs), kéo tỷ lệ rơi về dải lặp chu kỳ yếu (`periodic_set_strip`) từ `153` test xuống còn `6` test.
+- Nâng cấp [lattice.rs](fabric-nest/src/solver/lattice.rs): ưu tiên lưới không trượt ngang (zero-shear-first), tính mật độ thực có trừ phần thò biên và biên hữu hạn, khóa góc bậc hàng (`row_cliff`), giữ bắt buộc ô trực giao 90° trong top-8, mở rộng nhận diện cung tròn cong, tách 2 làn ngang (`dual_lane`) bằng mật độ diện tích đặc 2D thực tế, trượt khít đường nối theo từng hàng, đảo đáy/nóc biên và xoay 90° ở đuôi băng với 20 biến thể (giữ nguyên biến thể `0..11` tương thích đơn điệu V6).
+- Nâng cấp [constructive.rs](fabric-nest/src/solver/constructive.rs) và [sparrow.rs](fabric-nest/src/solver/sparrow.rs): ưu tiên xếp lồng cung tròn nối tiếp, sửa nhanh các ứng viên `lattice_seeds` sát biên (`L + 36 mm`), phân chia thời gian nén `Compress` trên máy 4–5 vCPU và thử biến hình hàng tinh thể kết hợp đuôi băng.
+- Chuyển toàn bộ kiểm thử và benchmark 1.000 test lên GitHub Actions miễn phí ([ci_and_benchmark.yml](.github/workflows/ci_and_benchmark.yml)): chạy song song 20 shard (50 test/shard, hoàn tất 1.000 test ở mốc 105 giây trong khoảng 1 giờ 11 phút, không tốn CPU máy cá nhân), tự động verify 100% và đóng gói JSON + SVG thành artifact tải về.
+
+| Bộ đo (105 giây/test, `seed = 42`) | Bản V6 (Kaggle) | Bản V7 (GitHub Actions 20 shard) | Chênh lệch |
+| :--- | ---: | ---: | ---: |
+| 52 `stress_tests/` (`--time-limit 2.5`) | 52/52 hợp lệ (`1.645` bộ) | 52/52 hợp lệ (`1.648` bộ) | +3 bộ |
+| 1.000 file `train/` hợp lệ (`--verify-only`) | 1.000 / 1.000 (100%) | 1.000 / 1.000 (100%) | 0 |
+| Tổng số bộ (`total_n`) trên 1.000 test | 17.927 bộ | 18.638 bộ | +711 bộ |
+| Hiệu suất dùng vải trung bình / trung vị / P90 | 77,19% / 77,45% / 81,52% | 80,10% / 80,15% / 84,62% | +2,91% / +2,70% / +3,10% |
+| Hiệu suất cao nhất | 88,52% | 89,47% (`set_000707`, 36 bộ) | +0,95% |
+| Tổng diện tích vải thừa (`total_WA`) | 2.053,10 m² | 1.790,57 m² | -262,53 m² (-12,8%) |
+| Số test đạt `>= 80%` / `>= 85%` | 223 / 14 | 517 / 80 | +294 / +66 |
+| Thắng / Hòa / Thua số bộ so với V6 | gốc | 549 / 432 / 19 | ròng +530 test |
+
 Bật `FABRIC_NEST_TRACE=1` để in ra stderr số bộ và `used_max_x` của Stage 1C / Stage 1, thời gian giải từng mức `n`, số lần đánh giá/giây và chiều dài bố cục trước/sau khi nén.
 
 ---
 
-## Hướng phát triển tiếp theo của dự án
+## Hướng phát triển tiếp theo (Lộ trình V8 và Vòng Chung kết)
 
-### 1. Hoàn thiện trước giờ thi Vòng loại
-- Đo thực tế ở mốc `--time-limit 105` trên máy Intel Core i7-13650HX (20 luồng): thử nghiệm `--threads 16`, `18`, `20` để tránh hạ xung nhiệt khi chạy liên tục và đối chiếu chéo kết quả lên cổng checker trực tuyến `https://it-hackathon-2026.vercel.app/`.
-- Dải hỗn hợp cho các bộ có nhiều tấm thân rất lớn (như `set_000048`): cho phép hai loại mảnh lớn có chiều cao ô gần tương đương xen kẽ trong cùng một dải thay vì tách dải riêng, giảm hao hụt đường nối dọc `1500 mm`.
-- Tối ưu ô tuần hoàn đa loại trên hình xuyến (2D torus lattice): gom 1 bộ đầy đủ vào một ô tuần hoàn rồi lặp theo hai trục cho các bộ rập có số bộ lớn.
+### 1. Lộ trình V8 từ phân tích 19,90% vải thừa còn lại của V7
+Giải phẫu hình học và ảnh layout trên 1.000 test V7 cho thấy 19,90% vải thừa gồm 1,28% khe dao cắt 1 mm bắt buộc (không thể giảm), 11,52% khe khí giữa các hàng chi tiết eo thắt, 3,23% hốc liên thông lớn (`>= 35.000 mm²`), 2,02% đuôi phải trống và 1,85% hao hụt mép biên (riêng dải nóc `y = 1400..1500` tụt còn 67,2% so với 83,4% ở giữa). Năm hạng mục ưu tiên cho V8 (mục tiêu đẩy trung bình lên 83% đến 85,5%):
+- Chèn mảnh nhỏ đồng bộ vào hốc bầu dục giữa hai hàng mảnh eo thắt ngay trong ô mạng cơ sở (co-tiling đa loại).
+- Chế độ đóng siêu khối hỗn hợp cho nhóm ít bộ, nhiều loại (`97` test `n <= 9, >= 12` loại đang có trung bình 75,54% và chiếm trọn toàn bộ 8 test dưới 70%).
+- Xếp gói 1 bộ hỗn hợp (mọi loại xoay tự do) vào khung chữ nhật đuôi phải trống cho 44 test đang dư `>= 1,0x` diện tích 1 bộ (217 test dư `>= 0,7x`).
+- Ràng buộc khớp độ dốc giữa hai băng kề nhau để xóa các khe chữ V rộng 300 đến 400 mm và trừ sẵn hành lang nóc liên tục để rải các mảnh dải hẹp.
+- Giữ song song một nhánh ứng viên thuần trực giao (`0°/90°`, không nghiêng) để loại bỏ triệt để 19 test V7 thua V6.
+- Đo thực tế ở mốc `--time-limit 105` trên máy Intel Core i7-13650HX (20 luồng) và đối chiếu chéo kết quả lên cổng checker trực tuyến `https://it-hackathon-2026.vercel.app/`.
 
 ### 2. Sẵn sàng mở rộng nhanh cho Vòng Chung kết
 Mã nguồn đã tách sẵn hợp đồng `Constraints` trong [model.rs](file:///e:/Hackathon/fabric-nest/src/model.rs) và hướng dẫn chi tiết từng bước sửa trong 10–20 phút tại [ARCHITECTURE.md](file:///e:/Hackathon/fabric-nest/ARCHITECTURE.md) cho các kịch bản phổ biến ở Vòng Chung kết:

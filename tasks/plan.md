@@ -95,7 +95,11 @@ flowchart TD
     T21 --> T22["Task 22: Đổ dải mặt nạ vị trí & nhét mảnh kệ đỉnh"]
     T22 --> T23["Task 23: Nối Stage 1C song song & Stage 2 LatticeSeed"]
     T23 --> T24["Task 24: Nghiệm thu V5 (80,10% ab_in, 1645 stress)"]
-    T24 --> T13
+    T24 --> T25["Task 25: V6 Kaggle 1000-test & Visual Audit"]
+    T25 --> T26["Task 26: V7 Lattice + Dual-Lane + Cloud CI 20-Shard"]
+    T26 --> T27["Task 27: V7 1000-test Benchmark (80,10%) & Waste Audit"]
+    T27 --> T28["Task 28: V8 Co-Tiling, Low-n Block & Tail-Box"]
+    T28 --> T14
 ```
 
 ## Tóm tắt các giai đoạn
@@ -116,6 +120,17 @@ flowchart TD
   2. Xây dựng bộ tìm ô cơ sở `LatticeCell` gồm cả cụm gạch biên phẳng lẫn cụm lồng thung lũng `[p0 - ux0, p0, p0 + ux0]`, chứng minh không va chạm bằng cửa sổ Cramer (`gap >= 1,001 mm`).
   3. Đổ dải theo mặt nạ vị trí tự lấp khe trên kệ đỉnh của dải trước, tách trượt dồn trái giữa phần kệ đỉnh và thân dải chính, nhét mảnh nhỏ và mảnh `quantity = 1` bằng con trỏ `x` đơn điệu.
   4. Chạy Stage 1C song song với Stage 1A qua `rayon::join` (nội suy dây cung tìm `n`), bổ sung `WorkerKind::LatticeSeed` cho Tầng 2 và nghiệm thu đạt `165` bộ (`80,10%`) trên `ab_in/` và `1.645` bộ (`52/52` hợp lệ) trên `stress_tests/`.
+- Giai đoạn 8 (Task 25–27), V6/V7 và hạ tầng Cloud CI 20 shard (đưa toàn tập 1.000 test `train/` từ `77,19%` lên `80,10%`, `+711` bộ):
+  1. Chạy benchmark toàn tập 1.000 test bản V6 trên Kaggle (105 giây/test, đạt `17.927` bộ, `77,19%`) và soi trực quan nguyên nhân mất mật độ.
+  2. Triển khai V7: tách `Stage 1C` không tranh chấp trước `Stage 1A`, ưu tiên ô không trượt ngang, khóa góc bậc hàng, giữ ô trực giao 90° trong top-8, tách 2 làn ngang theo mật độ diện tích đặc 2D, trượt khít theo hàng, xoay 90° đuôi băng với 20 biến thể và chạy `Compress` chia thời gian trên runner 4–5 vCPU.
+  3. Thiết lập GitHub Actions CI + ma trận 20 shard song song ([ci_and_benchmark.yml](file:///e:/Hackathon/.github/workflows/ci_and_benchmark.yml)) chạy trọn 1.000 test ở mốc 105 giây trong ~1 giờ 11 phút (0% CPU máy cá nhân): đạt `1.000/1.000` hợp lệ, `18.638` bộ (`+711` bộ so với V6), trung bình `80,10%`, đỉnh `89,47%`, giảm `262,53 m²` vải thừa.
+  4. Phân rã 19,90% vải thừa còn lại của V7 trên toàn bộ 1.000 test và 22 ảnh layout để chốt 5 đầu việc trọng tâm cho V8.
+- Giai đoạn 9 (Task 28, kế hoạch V8 hướng mốc 83% đến 85,5% trung bình trên 1.000 test):
+  1. Chèn mảnh nhỏ đồng bộ vào eo lõm hình bầu dục ngay bên trong ô mạng cơ sở (co-tiling đa loại, đánh thẳng vào phần 11,52% khe khí giữa hàng).
+  2. Chế độ đóng siêu khối hỗn hợp cho nhóm `n <= 9, >= 12` loại (`97` test đang ở `75,54%`, chiếm trọn 8 test dưới 70%).
+  3. Bộ xếp 1 bộ hỗn hợp vào khung chữ nhật đuôi phải trống cho 44 test dư `>= 1,0x` bộ (`217` test dư `>= 0,7x` bộ).
+  4. Ràng buộc khớp độ dốc giữa hai băng kề nhau kết hợp hành lang nóc liên tục xuyên nhiều băng cho mảnh dải hẹp.
+  5. Giữ song song một nhánh ứng viên thuần trực giao (`0°/90°`, không nghiêng) để loại bỏ hoàn toàn 19 ca thụt lùi so với V6.
 
 ## Rủi ro và phương án phòng ngừa
 
