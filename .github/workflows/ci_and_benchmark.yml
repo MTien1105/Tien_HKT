@@ -27,6 +27,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_RUSTFLAGS: "-C target-cpu=x86-64-v3"
 
 jobs:
   quick-verify:
@@ -43,6 +44,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "fabric-nest -> target"
+          shared-key: "x86-64-v3"
 
       - name: Run all unit tests (release)
         working-directory: fabric-nest
@@ -140,6 +142,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "fabric-nest -> target"
+          shared-key: "x86-64-v3"
 
       - name: Compile native binary for this runner
         working-directory: fabric-nest
