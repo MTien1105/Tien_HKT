@@ -909,12 +909,14 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         && now_s1e + Duration::from_millis(160) < deadline
     {
         let jostle_frac = if best_n <= 10 && problem.pieces.len() >= 10 {
-            0.18
+            0.22
+        } else if cur_util_after_1c < 0.76 {
+            0.16
         } else {
             0.10
         };
         let jostle_cap =
-            Duration::from_secs_f64((safe_secs * jostle_frac * thread_scale).clamp(0.30, 3.60));
+            Duration::from_secs_f64((safe_secs * jostle_frac * thread_scale).clamp(0.30, 4.50));
         if let Some(jostle_cand) = strip_pack::solve_jostle_metaheuristic(
             &prep,
             &lattice_cells,

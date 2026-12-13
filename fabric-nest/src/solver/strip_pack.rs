@@ -554,10 +554,111 @@ fn build_singleton_brick(
     finalize_macro_brick(prep, orients)
 }
 
+fn build_pocket_host_brick(
+    prep: &PreparedProblem,
+    host_idx: usize,
+    rem: &mut [usize],
+    safe_gap: f64,
+) -> Option<MacroBrick> {
+    if rem[host_idx] == 0 {
+        return None;
+    }
+    let hp = &prep.pieces[host_idx];
+    if hp.clean_poly.is_empty() {
+        return None;
+    }
+    // Find first direct guest matching `host_idx`
+    let first_pm = (0..prep.pieces.len()).find_map(|g| {
+        if rem[g] == 0 {
+            return None;
+        }
+        let pm = prep.pieces[g].pocket_mate.as_ref()?;
+        if pm.host_spec == host_idx {
+            Some(pm.clone())
+        } else {
+            None
+        }
+    })?;
+
+    let host_inst = build_instance(
+        prep,
+        host_idx,
+        0,
+        RigidTransform::around_pivot(first_pm.host_theta, hp.pivot, Vec2::ZERO),
+    );
+    let mut members: Vec<PlacedInstance> = vec![host_inst];
+    let mut used_counts: Vec<(usize, usize)> = vec![(host_idx, 1)];
+
+    for g in 0..prep.pieces.len() {
+        if g == host_idx || rem[g] == 0 {
+            continue;
+        }
+        let Some(pm0) = &prep.pieces[g].pocket_mate else {
+            continue;
+        };
+        if pm0.host_spec != host_idx {
+            continue;
+        }
+        let gp = &prep.pieces[g];
+        let slots = if !gp.pocket_slots.is_empty() {
+            &gp.pocket_slots[..]
+        } else {
+            std::slice::from_ref(pm0)
+        };
+        let mut g_added = 0usize;
+        for pm in slots {
+            if g_added >= rem[g] || members.len() >= 6 {
+                break;
+            }
+            let dth = (pm.host_theta - first_pm.host_theta)
+                .abs()
+                .rem_euclid(TAU);
+            if dth > 0.03 && (TAU - dth) > 0.03 {
+                continue;
+            }
+            let cand = build_instance(
+                prep,
+                g,
+                0,
+                RigidTransform::around_pivot(pm.guest_theta, gp.pivot, pm.rel_offset),
+            );
+            if members
+                .iter()
+                .all(|m| !instances_violate_gap(m, &cand, prep, safe_gap))
+            {
+                members.push(cand);
+                g_added += 1;
+            }
+        }
+        if g_added > 0 {
+            used_counts.push((g, g_added));
+        }
+    }
+
+    if used_counts.len() < 2 {
+        return None;
+    }
+    let sheet_w = prep.problem.width;
+    let margin = 1e-4;
+    let mut orients = Vec::with_capacity(4);
+    for k in 0..4 {
+        if let Some(o) = rotate_cluster_orient(prep, &members, (k as f64) * FRAC_PI_2, sheet_w, margin)
+        {
+            orients.push(o);
+        }
+    }
+    let brick = finalize_macro_brick(prep, orients)?;
+    for (sp, cnt) in used_counts {
+        rem[sp] -= cnt;
+    }
+    Some(brick)
+}
+
 /// Decomposes a per-spec demand vector `demand[0..M]` into high-density `MacroBrick`s:
-/// - `mode == 0`: `ArcStack` -> Chiral `PeerPair` -> `180° SelfPair` (+ oval guest) -> `Single`
-/// - `mode == 1`: `ArcStack` -> `180° SelfPair` -> Chiral `PeerPair` on odd remainders -> `Single`
+/// - `mode == 0`: `ArcStack` -> `PocketHost` -> Chiral `PeerPair` -> `180° SelfPair` -> `Single`
+/// - `mode == 1`: `ArcStack` -> `PocketHost` -> `180° SelfPair` -> Chiral `PeerPair` -> `Single`
 /// - `mode == 2`: `ArcStack` -> Pure `Single`s (maximum fine-grained pocket flexibility)
+/// - `mode == 3`: Pure unbundled `Single`s (every piece independent, for tail-box & cavity filling)
 pub(crate) fn decompose_demand_into_bricks(
     prep: &PreparedProblem,
     cells: &[Vec<LatticeCell>],
@@ -577,26 +678,28 @@ pub(crate) fn decompose_demand_into_bricks(
         })
         .collect();
 
-    // 1. Bundle curved collars/waistbands (`fill < 0.45`) into compact nested spoon stacks (`3..=6` arcs)
-    for s in 0..prep.pieces.len() {
-        while rem[s] >= 3 {
-            let chunk = if rem[s] >= 10 {
-                6
-            } else if rem[s] >= 8 {
-                4
-            } else {
-                rem[s].min(6)
-            };
-            if let Some(arc_b) = build_arc_stack_brick(prep, s, chunk, safe_gap) {
-                bricks.push(arc_b);
-                rem[s] -= chunk;
-            } else {
-                break;
+    if mode < 3 {
+        // 1. Bundle curved collars/waistbands (`fill < 0.45`) into compact nested spoon stacks (`3..=6` arcs)
+        for s in 0..prep.pieces.len() {
+            while rem[s] >= 3 {
+                let chunk = if rem[s] >= 10 {
+                    6
+                } else if rem[s] >= 8 {
+                    4
+                } else {
+                    rem[s].min(6)
+                };
+                if let Some(arc_b) = build_arc_stack_brick(prep, s, chunk, safe_gap) {
+                    bricks.push(arc_b);
+                    rem[s] -= chunk;
+                } else {
+                    break;
+                }
             }
         }
     }
 
-    if mode % 3 == 0 {
+    if mode == 0 {
         // Chiral PeerPair first (`piece1 + piece13`, left/right garment mates!)
         for pidx in 0..prep.peer_pairs.len() {
             let sa = prep.peer_pairs[pidx].spec_a;
@@ -614,8 +717,8 @@ pub(crate) fn decompose_demand_into_bricks(
         }
     }
 
-    if mode % 3 != 2 {
-        // 180-deg SelfPair bricks (+ optional zero-period oval CoTileSlot guest)
+    if mode < 2 {
+        // 180-deg SelfPair bricks
         let mut order: Vec<usize> = (0..prep.pieces.len()).filter(|&s| rem[s] >= 2).collect();
         order.sort_by(|&a, &b| prep.pieces[b].area.total_cmp(&prep.pieces[a].area));
         for s in order {
@@ -630,7 +733,7 @@ pub(crate) fn decompose_demand_into_bricks(
         }
     }
 
-    if mode % 3 == 1 {
+    if mode == 1 {
         // Pair up odd `1` remainders across distinct chiral/complementary panels!
         for pidx in 0..prep.peer_pairs.len() {
             let sa = prep.peer_pairs[pidx].spec_a;
@@ -643,6 +746,21 @@ pub(crate) fn decompose_demand_into_bricks(
                     }
                     rem[sa] -= pairs;
                     rem[sb] -= pairs;
+                }
+            }
+        }
+    }
+
+    if mode < 2 {
+        // Pre-dock remaining concave pocket mates (`Conv(Host) \ Host`) into zero-area composite bricks
+        let mut hosts: Vec<usize> = (0..prep.pieces.len()).filter(|&s| rem[s] > 0).collect();
+        hosts.sort_by(|&a, &b| prep.pieces[b].area.total_cmp(&prep.pieces[a].area));
+        for h in hosts {
+            while rem[h] > 0 {
+                if let Some(pb) = build_pocket_host_brick(prep, h, &mut rem, safe_gap) {
+                    bricks.push(pb);
+                } else {
+                    break;
                 }
             }
         }
@@ -1513,9 +1631,181 @@ pub fn append_sets_skyline(
             cur_insts = best_layout;
             cur_n += 1;
             gained_any = true;
-        } else {
-            break;
+            continue;
         }
+
+        // Tail-Window + New-Set Combined Skyline Repack:
+        // Breaks artificial vertical band walls (e.g. X = 5450 mm) by vacating the last 900 mm
+        // alongside the new set so old + new pieces co-rotate (`0°/90°` + `PeerPair`) across [x_cut, L].
+        if Instant::now() + Duration::from_millis(180) < deadline && used_mx > 750.0 {
+            let mut combined_win: Option<Vec<PlacedInstance>> = None;
+            let rep_cap_dl = (Instant::now() + Duration::from_millis(160)).min(deadline);
+            for span in [900.0_f64, 1450.0_f64] {
+                if Instant::now() + Duration::from_millis(45) >= rep_cap_dl {
+                    break;
+                }
+                let x_cut = (used_mx - span).max(0.0);
+                let mut fixed_obs: Vec<PlacedInstance> = Vec::with_capacity(cur_insts.len());
+                let mut ruined: Vec<(usize, usize, usize)> = Vec::new();
+                for (i, inst) in cur_insts.iter().enumerate() {
+                    if inst.aabb.max_x <= x_cut {
+                        fixed_obs.push(inst.clone());
+                    } else {
+                        ruined.push((i, inst.spec_idx, inst.set_id));
+                    }
+                }
+                if ruined.len() <= 72 {
+                    let base_len = cur_insts.len();
+                    let mut new_offset = 0usize;
+                    for (sp, &q_sp) in one_set_demand.iter().enumerate() {
+                        for _ in 0..q_sp {
+                            ruined.push((base_len + new_offset, sp, next_set_id));
+                            new_offset += 1;
+                        }
+                    }
+                    for v_seed in 0..3usize {
+                        if Instant::now() >= rep_cap_dl {
+                            break;
+                        }
+                        let sub_dl = (Instant::now() + Duration::from_millis(55)).min(rep_cap_dl);
+                        if let Some(repacked) = recreate_window_skyline(
+                            prep,
+                            cells,
+                            &fixed_obs,
+                            &ruined,
+                            x_cut,
+                            l,
+                            STAGE1_SAFE_GAP,
+                            v_seed,
+                            sub_dl,
+                        ) {
+                            let mut out = fixed_obs.clone();
+                            out.extend(repacked.into_iter().map(|(_, inst)| inst));
+                            if out.len() == cur_insts.len() + prep.pieces_per_set {
+                                combined_win = Some(out);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if combined_win.is_some() {
+                    break;
+                }
+            }
+            if let Some(win_layout) = combined_win {
+                cur_insts = win_layout;
+                cur_n += 1;
+                gained_any = true;
+                continue;
+            }
+        }
+
+        // Unbundled Single-Piece Fallback + Soft Tail-Append + Windowed Sparrow Repair:
+        // When rigid MacroBricks miss by 1-8 pieces, place each piece independently into cavities/tail
+        // and invoke focused tail-window Sparrow separation for any remaining unplaced pieces!
+        if Instant::now() + Duration::from_millis(80) < deadline {
+            let mut single_bricks =
+                decompose_demand_into_bricks(prep, cells, &one_set_demand, 3, STAGE1_SAFE_GAP);
+            let mut best_soft: Option<(usize, f64, Vec<PlacedInstance>, Vec<usize>)> = None;
+
+            for strat in 0..3usize {
+                if Instant::now() + Duration::from_millis(40) >= deadline {
+                    break;
+                }
+                single_bricks.sort_by(|a, b| match strat {
+                    0 => b.solid_area.total_cmp(&a.solid_area),
+                    1 => b.max_dim.total_cmp(&a.max_dim),
+                    _ => (b.solid_area + b.min_w * 200.0)
+                        .total_cmp(&(a.solid_area + a.min_w * 200.0)),
+                });
+                let mut placed = cur_insts.clone();
+                placed.reserve(prep.pieces_per_set);
+                let mut grid = SpatialIndex::new(l + 100.0, w, 120.0, total_cap);
+                for (idx, inst) in placed.iter().enumerate() {
+                    grid.upsert(idx, inst.aabb);
+                }
+                let mut sky = base_sky;
+                let mut cur_mx = used_mx;
+                let mut cands = Vec::with_capacity(64);
+                let mut ys_buf = Vec::with_capacity(32);
+                let mut unplaced_specs: Vec<usize> = Vec::new();
+                let mut unplaced_area = 0.0_f64;
+
+                for (bi, brick) in single_bricks.iter().enumerate() {
+                    if (bi & 3) == 0 && Instant::now() >= deadline {
+                        break;
+                    }
+                    let prev_len = placed.len();
+                    if place_brick_left_gravity(
+                        prep,
+                        brick,
+                        strat % 3,
+                        strat % 2 == 1,
+                        true,
+                        1e-4,
+                        l,
+                        cur_mx,
+                        &mut sky,
+                        &mut placed,
+                        &mut grid,
+                        &mut cands,
+                        &mut ys_buf,
+                        STAGE1_SAFE_GAP,
+                    ) {
+                        for inst in &mut placed[prev_len..] {
+                            inst.set_id = next_set_id;
+                            if inst.aabb.max_x > cur_mx {
+                                cur_mx = inst.aabb.max_x;
+                            }
+                        }
+                    } else {
+                        let sp = brick.orients[0].members[0].spec_idx;
+                        unplaced_specs.push(sp);
+                        unplaced_area += prep.pieces[sp].area;
+                    }
+                }
+
+                if unplaced_specs.is_empty() && placed.len() == cur_insts.len() + prep.pieces_per_set {
+                    best_soft = Some((0, 0.0, placed, Vec::new()));
+                    break;
+                }
+                if best_soft
+                    .as_ref()
+                    .is_none_or(|(bc, ba, _, _)| (unplaced_specs.len(), unplaced_area) < (*bc, *ba))
+                {
+                    best_soft = Some((unplaced_specs.len(), unplaced_area, placed, unplaced_specs));
+                }
+            }
+
+            if let Some((cnt, _, partial_placed, unplaced_specs)) = best_soft {
+                if cnt == 0 {
+                    cur_insts = partial_placed;
+                    cur_n += 1;
+                    gained_any = true;
+                    continue;
+                }
+                let max_repair = (prep.pieces_per_set / 3).clamp(2, 8);
+                if cnt <= max_repair && Instant::now() + Duration::from_millis(120) < deadline {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let rep_budget = rem.min(Duration::from_millis(850));
+                    if let Some(repaired) = crate::solver::sparrow::soft_append_tail_repair(
+                        prep,
+                        &partial_placed,
+                        &unplaced_specs,
+                        next_set_id,
+                        (used_mx - 420.0).max(0.0),
+                        rep_budget,
+                        deadline,
+                    ) {
+                        cur_insts = repaired;
+                        cur_n += 1;
+                        gained_any = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
     }
 
     if gained_any {
@@ -1672,6 +1962,106 @@ fn jostle_oscillate_once(
     Some((new_mx, l_placed, new_order, l_spans))
 }
 
+/// Unbundles a near-sheet MacroBrick layout into individual pieces and slides each piece
+/// strictly leftward (`-x`) toward `0` using `SpatialIndex` + `chunk_pair_clear_dx` + bisection,
+/// collapsing staircase steps between adjacent multi-piece bricks.
+fn unbundle_compact_left_fast(
+    prep: &PreparedProblem,
+    insts: &[PlacedInstance],
+    max_len: f64,
+    safe_gap: f64,
+    deadline: Instant,
+) -> (f64, Vec<PlacedInstance>) {
+    if insts.is_empty() || Instant::now() >= deadline {
+        return (layout_used_max_x(insts), insts.to_vec());
+    }
+    let sheet_w = prep.problem.width;
+    let margin = 1e-4;
+    let mut placed = insts.to_vec();
+    let mut grid = SpatialIndex::new(max_len + 200.0, sheet_w, 120.0, placed.len() + 8);
+    for (idx, inst) in placed.iter().enumerate() {
+        grid.upsert(idx, inst.aabb);
+    }
+    let mut order: Vec<usize> = (0..placed.len()).collect();
+    order.sort_by(|&a, &b| placed[a].aabb.min_x.total_cmp(&placed[b].aabb.min_x));
+    let mut cands = Vec::with_capacity(48);
+
+    for (step, &idx) in order.iter().enumerate() {
+        if (step & 15) == 0 && Instant::now() >= deadline {
+            break;
+        }
+        let orig = placed[idx].clone();
+        grid.remove(idx);
+
+        let mut hi_x = 0.0_f64;
+        let mut lo_x = -(orig.aabb.min_x - margin).max(0.0);
+        if lo_x < -0.25 {
+            // Walk leftward from 0 toward `lo_x` in adaptive probes, then bisect exact clear contact
+            let mut probe = 18.0_f64;
+            let mut hit_bad = false;
+            while hi_x - probe > lo_x {
+                let try_dx = hi_x - probe;
+                let cand = translate_instance(&orig, orig.set_id, Vec2::new(try_dx, 0.0));
+                let ok = inside_sheet_len(&cand, prep, max_len, margin, safe_gap) && {
+                    grid.query(cand.aabb.expanded(safe_gap), usize::MAX, &mut cands);
+                    cands
+                        .iter()
+                        .all(|&nid| !instances_violate_gap(&cand, &placed[nid], prep, safe_gap))
+                };
+                if ok {
+                    hi_x = try_dx;
+                    probe *= 1.85;
+                } else {
+                    lo_x = try_dx;
+                    hit_bad = true;
+                    break;
+                }
+            }
+            if !hit_bad && lo_x < hi_x - 0.1 {
+                let cand = translate_instance(&orig, orig.set_id, Vec2::new(lo_x, 0.0));
+                let ok = inside_sheet_len(&cand, prep, max_len, margin, safe_gap) && {
+                    grid.query(cand.aabb.expanded(safe_gap), usize::MAX, &mut cands);
+                    cands
+                        .iter()
+                        .all(|&nid| !instances_violate_gap(&cand, &placed[nid], prep, safe_gap))
+                };
+                if ok {
+                    hi_x = lo_x;
+                } else {
+                    hit_bad = true;
+                }
+            }
+            if hit_bad {
+                for _ in 0..6 {
+                    let mid = 0.5 * (lo_x + hi_x);
+                    let cand = translate_instance(&orig, orig.set_id, Vec2::new(mid, 0.0));
+                    let ok = inside_sheet_len(&cand, prep, max_len, margin, safe_gap) && {
+                        grid.query(cand.aabb.expanded(safe_gap), usize::MAX, &mut cands);
+                        cands
+                            .iter()
+                            .all(|&nid| !instances_violate_gap(&cand, &placed[nid], prep, safe_gap))
+                    };
+                    if ok {
+                        hi_x = mid;
+                    } else {
+                        lo_x = mid;
+                    }
+                }
+            }
+        }
+
+        let moved = if hi_x < -1e-4 {
+            translate_instance(&orig, orig.set_id, Vec2::new(hi_x, 0.0))
+        } else {
+            orig
+        };
+        grid.upsert(idx, moved.aabb);
+        placed[idx] = moved;
+    }
+
+    (layout_used_max_x(&placed), placed)
+}
+
 /// Searches for `n_target` complete sets on `[0, ext_length]` across all Rayon threads using
 /// MacroBrick Skyline BLF + Bidirectional Left-Right Jostle + Bottleneck-First Sequence Mutation.
 /// Returns up to `8` shortest strictly-feasible (`0.0` overlap) layouts sorted by `used_max_x`.
@@ -1680,6 +2070,17 @@ pub fn solve_extended_jostle_seeds(
     cells: &[Vec<LatticeCell>],
     n_target: usize,
     ext_length: f64,
+    deadline: Instant,
+) -> Vec<(f64, Vec<PlacedInstance>)> {
+    solve_extended_jostle_seeds_with_seed(prep, cells, n_target, ext_length, 0, deadline)
+}
+
+fn solve_extended_jostle_seeds_with_seed(
+    prep: &PreparedProblem,
+    cells: &[Vec<LatticeCell>],
+    n_target: usize,
+    ext_length: f64,
+    base_seed: u64,
     deadline: Instant,
 ) -> Vec<(f64, Vec<PlacedInstance>)> {
     if n_target == 0 || n_target > prep.n_max_strict || Instant::now() >= deadline {
@@ -1706,7 +2107,7 @@ pub fn solve_extended_jostle_seeds(
         if Instant::now() >= deadline || found_in_sheet.load(Ordering::Relaxed) {
             return;
         }
-        let decomp_mode = w_id % 3;
+        let decomp_mode = (w_id + (base_seed as usize)) % 3;
         let bricks =
             decompose_demand_into_bricks(prep, cells, &demand, decomp_mode, STAGE1_SAFE_GAP);
         if bricks.is_empty() {
@@ -1718,7 +2119,7 @@ pub fn solve_extended_jostle_seeds(
             bricks[a]
                 .is_small
                 .cmp(&bricks[b].is_small)
-                .then_with(|| match w_id % 4 {
+                .then_with(|| match (w_id + (base_seed as usize)) % 4 {
                     0 => bricks[b].solid_area.total_cmp(&bricks[a].solid_area),
                     1 => bricks[b].max_dim.total_cmp(&bricks[a].max_dim),
                     2 => (bricks[b].solid_area * bricks[b].fill)
@@ -1728,9 +2129,10 @@ pub fn solve_extended_jostle_seeds(
                 })
         });
 
-        let mut orient_biases = vec![(w_id % 3) as u8; bricks.len()];
+        let mut orient_biases = vec![((w_id + (base_seed as usize)) % 3) as u8; bricks.len()];
         let mut rng = StdRng::seed_from_u64(
             0xD1B5_4A32_D192_ED03_u64
+                .wrapping_add(base_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 .wrapping_add((n_target as u64) * 9973)
                 .wrapping_add((w_id as u64) * 131_071),
         );
@@ -1749,7 +2151,20 @@ pub fn solve_extended_jostle_seeds(
             return;
         };
 
-        let record_layout = |mx: f64, mut layout: Vec<PlacedInstance>| {
+        let record_layout = |mut mx: f64, mut layout: Vec<PlacedInstance>| {
+            if mx > sheet_l && mx <= sheet_l * 1.045 && Instant::now() + Duration::from_millis(35) < deadline {
+                let (cm_x, cm_lay) = unbundle_compact_left_fast(
+                    prep,
+                    &layout,
+                    mx + 1.0,
+                    STAGE1_SAFE_GAP,
+                    deadline,
+                );
+                if cm_x + 0.1 < mx {
+                    mx = cm_x;
+                    layout = cm_lay;
+                }
+            }
             if !assign_canonical_set_ids(prep, n_target, &mut layout) {
                 return;
             }
@@ -1915,7 +2330,7 @@ pub fn solve_jostle_metaheuristic(
     prep: &PreparedProblem,
     cells: &[Vec<LatticeCell>],
     floor_n: usize,
-    _seed: u64,
+    seed: u64,
     deadline: Instant,
 ) -> Option<Vec<PlacedInstance>> {
     if prep.n_max_strict == 0 || Instant::now() >= deadline {
@@ -1930,19 +2345,30 @@ pub fn solve_jostle_metaheuristic(
         (floor_n + 1).min(prep.n_max_strict)
     };
 
-    // Also allow finding a much shorter `floor_n` layout if `target_n` is tight and `floor_n <= 16`
+    let mut cur_seed = seed;
     while target_n <= prep.n_max_strict && Instant::now() + Duration::from_millis(80) < deadline {
         if target_n * prep.pieces_per_set > 850 {
             break;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         let step_dl = if target_n == floor_n + 1 {
-            deadline
+            if floor_n <= 10 && rem >= Duration::from_millis(900) {
+                (Instant::now() + rem.mul_f64(0.55)).min(deadline)
+            } else {
+                deadline
+            }
         } else {
             (Instant::now() + Duration::from_secs_f64((rem.as_secs_f64() * 0.65).max(0.25)))
                 .min(deadline)
         };
-        let seeds = solve_extended_jostle_seeds(prep, cells, target_n, sheet_l * 1.14, step_dl);
+        let seeds = solve_extended_jostle_seeds_with_seed(
+            prep,
+            cells,
+            target_n,
+            sheet_l * 1.14,
+            cur_seed,
+            step_dl,
+        );
         if let Some((mx, insts)) = seeds.into_iter().next() {
             if mx <= sheet_l {
                 best_win = Some(insts);
@@ -1950,7 +2376,30 @@ pub fn solve_jostle_metaheuristic(
                     break;
                 }
                 target_n += 1;
+                cur_seed = cur_seed.wrapping_add(1);
                 continue;
+            }
+        }
+        // Multi-seed restart when initial pass missed within remaining budget on low-n sets
+        if Instant::now() + Duration::from_millis(260) < deadline && cur_seed == seed {
+            cur_seed = cur_seed.wrapping_add(1);
+            let seeds2 = solve_extended_jostle_seeds_with_seed(
+                prep,
+                cells,
+                target_n,
+                sheet_l * 1.14,
+                cur_seed,
+                deadline,
+            );
+            if let Some((mx, insts)) = seeds2.into_iter().next() {
+                if mx <= sheet_l {
+                    best_win = Some(insts);
+                    if target_n == prep.n_max_strict {
+                        break;
+                    }
+                    target_n += 1;
+                    continue;
+                }
             }
         }
         break;
@@ -1984,8 +2433,9 @@ pub fn recreate_window_skyline(
         buckets[sp].push((st_idx, sid));
     }
 
+    let decomp_mode = variant_seed % 4;
     let mut bricks =
-        decompose_demand_into_bricks(prep, cells, &demand, variant_seed % 3, safe_gap);
+        decompose_demand_into_bricks(prep, cells, &demand, decomp_mode, safe_gap);
     bricks.sort_by(|a, b| {
         a.is_small
             .cmp(&b.is_small)
@@ -2012,9 +2462,9 @@ pub fn recreate_window_skyline(
     }
 
     let mut cands = Vec::with_capacity(64);
-    let mut ys_buf = Vec::with_capacity(28);
+    let mut ys_buf = Vec::with_capacity(32);
     let base_len = fixed_obs.len();
-    let x_start = x_lo.max(1e-4);
+    let x_start = if x_lo > 200.0 { (x_lo - 100.0).max(1e-4) } else { x_lo.max(1e-4) };
 
     for (bi, brick) in bricks.iter().enumerate() {
         if (bi & 7) == 0 && Instant::now() >= deadline {

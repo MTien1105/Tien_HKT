@@ -2223,6 +2223,211 @@ fn build_composite_pocket_lattice_cell(
     Some((best, included_specs))
 }
 
+/// Builds a chiral/complementary `LatticeCell` directly from `prep.peer_pairs` when `spec_idx`
+/// pairs cleanly with an unconsumed partner (`q_a == q_b` or `q_partner >= q_self` with `q_partner % q_self == 0`).
+fn build_peer_pair_lattice_cell(
+    prep: &PreparedProblem,
+    cells: &[Vec<LatticeCell>],
+    spec_idx: usize,
+    consumed: &[bool],
+    is_arc_spec: &[bool],
+    safe_gap: f64,
+) -> Option<(LatticeCell, Vec<(usize, usize)>)> {
+    if prep.peer_pairs.is_empty() {
+        return None;
+    }
+    let q_self = prep.problem.pieces[spec_idx].quantity.max(1);
+    let sheet_w = prep.problem.width;
+    let mut best_cand: Option<(f64, LatticeCell, Vec<(usize, usize)>)> = None;
+
+    for pp_tpl in prep.peer_pairs.iter().take(10) {
+        let (other_idx, is_a) = if pp_tpl.spec_a == spec_idx {
+            (pp_tpl.spec_b, true)
+        } else if pp_tpl.spec_b == spec_idx {
+            (pp_tpl.spec_a, false)
+        } else {
+            continue;
+        };
+        let _ = is_a;
+        if consumed[other_idx] || is_arc_spec[other_idx] {
+            continue;
+        }
+        let q_other = prep.problem.pieces[other_idx].quantity.max(1);
+        if q_self != q_other {
+            continue;
+        }
+        let pa = &prep.pieces[pp_tpl.spec_a];
+        let pb = &prep.pieces[pp_tpl.spec_b];
+        let ia = build_instance(
+            prep,
+            pp_tpl.spec_a,
+            0,
+            RigidTransform::around_pivot(pp_tpl.theta_a, pa.pivot, Vec2::ZERO),
+        );
+        let ib = build_instance(
+            prep,
+            pp_tpl.spec_b,
+            0,
+            RigidTransform::around_pivot(pp_tpl.theta_b, pb.pivot, pp_tpl.offset_b),
+        );
+        if instances_violate_gap(&ia, &ib, prep, safe_gap) {
+            continue;
+        }
+        let solo_a = cells[pp_tpl.spec_a].first().map_or(0.0, |c| c.strip_density);
+        let solo_b = cells[pp_tpl.spec_b].first().map_or(0.0, |c| c.strip_density);
+        let solo_avg = 0.5 * (solo_a + solo_b);
+
+        let (norm, cw, ch) = normalize_cluster(vec![ia, ib]);
+        for horiz in [true, false] {
+            if !horiz && ch > sheet_w * 0.65 {
+                continue;
+            }
+            if let Some(cell) = fit_lattice_cell(spec_idx, norm.clone(), cw, ch, horiz, prep, safe_gap) {
+                let min_req = if q_self == 1 {
+                    solo_avg - 0.025
+                } else {
+                    solo_avg - 0.008
+                };
+                if cell.strip_density >= min_req
+                    && best_cand
+                        .as_ref()
+                        .is_none_or(|(bd, _, _)| cell.strip_density > *bd + 1e-5)
+                {
+                    let specs = vec![(pp_tpl.spec_a, 1), (pp_tpl.spec_b, 1)];
+                    best_cand = Some((cell.strip_density, cell, specs));
+                }
+            }
+        }
+    }
+
+    best_cand.map(|(_, cell, specs)| (cell, specs))
+}
+
+/// Fills the inter-row diamond/hourglass pocket between `{0, u, v, u + v}` of `spec_idx`'s primary
+/// `LatticeCell` with an unconsumed small piece `g_idx` (`q_g >= q_h`) for zero extra bounding area!
+fn build_interrow_hourglass_cell(
+    prep: &PreparedProblem,
+    cells: &[Vec<LatticeCell>],
+    spec_idx: usize,
+    consumed: &[bool],
+    is_arc_spec: &[bool],
+    safe_gap: f64,
+    deadline: Instant,
+) -> Option<(LatticeCell, Vec<(usize, usize)>)> {
+    let base_cell = cells.get(spec_idx)?.first()?;
+    if base_cell.members.len() > 2 {
+        return None;
+    }
+    let q_h = prep.problem.pieces[spec_idx].quantity.max(1);
+    let h_area = prep.pieces[spec_idx].area * (base_cell.members.len() as f64);
+    let mult_per_cell = base_cell.members.len();
+    let sheet_w = prep.problem.width;
+    let margin = 1e-4;
+
+    // Collect candidate small guests that fit in the diamond pocket without inflating period (u, v)
+    let mut guests: Vec<usize> = (0..prep.pieces.len())
+        .filter(|&g| {
+            g != spec_idx
+                && !consumed[g]
+                && !is_arc_spec[g]
+                && prep.pieces[g].pocket_mate.is_none()
+                && prep.problem.pieces[g].quantity >= q_h * mult_per_cell
+                && prep.pieces[g].area >= 350.0
+                && prep.pieces[g].area <= h_area * 0.36
+                && prep.pieces[g].bounding_radius * 2.0 < base_cell.u.x.max(base_cell.v.y) * 1.15
+        })
+        .collect();
+    guests.sort_by(|&a, &b| prep.pieces[b].area.total_cmp(&prep.pieces[a].area));
+    guests.truncate(4);
+
+    for g_idx in guests {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let gp = &prep.pieces[g_idx];
+        let mut angs: Vec<f64> = gp.candidate_angles.iter().take(4).copied().collect();
+        if matches!(prep.problem.constraints.rotation, RotationPolicy::Continuous) {
+            for &extra in &[0.0, FRAC_PI_2] {
+                if !angs.iter().any(|&a| (a - extra).abs() < 0.05) {
+                    angs.push(extra);
+                }
+            }
+        }
+
+        let u = base_cell.u;
+        let v = base_cell.v;
+        let samples = [
+            (u + v) * 0.5,
+            u * 0.5 + v * 0.25,
+            u * 0.5 + v * 0.75,
+            u * 0.25 + v * 0.5,
+            u * 0.75 + v * 0.5,
+            u * 0.5,
+            v * 0.5,
+        ];
+        for &th in &angs {
+            for &pt in &samples {
+                let cand_g = build_instance(
+                    prep,
+                    g_idx,
+                    0,
+                    RigidTransform::around_pivot(th, gp.pivot, pt),
+                );
+                let mut clear_ok = true;
+                'nbr_chk: for ni in -1..=1isize {
+                    for nj in -1..=1isize {
+                        let d = u * (ni as f64) + v * (nj as f64);
+                        for m in &base_cell.members {
+                            let tm = translate_instance(m, 0, d);
+                            if instances_violate_gap(&cand_g, &tm, prep, safe_gap) {
+                                clear_ok = false;
+                                break 'nbr_chk;
+                            }
+                        }
+                    }
+                }
+                if clear_ok {
+                    let mut fused = base_cell.members.clone();
+                    fused.push(cand_g);
+                    let mut comb_box = fused[0].aabb;
+                    for m in &fused[1..] {
+                        comb_box = comb_box.union(m.aabb);
+                    }
+                    let cw = comb_box.width();
+                    let ch = comb_box.height();
+                    if ch <= sheet_w - 2.0 * margin
+                        && verify_lattice_basis(&fused, cw, ch, u, v, prep, safe_gap)
+                    {
+                        let det = u.cross(v).abs();
+                        let areas: Vec<f64> =
+                            fused.iter().map(|m| prep.pieces[m.spec_idx].area).collect();
+                        let cluster_area: f64 = areas.iter().sum();
+                        let bulk_density = cluster_area / det;
+                        let (strip_density, top_shelf_h) =
+                            eval_strip_metrics(&fused, cw, u, v, &areas, sheet_w, margin);
+                        if strip_density > base_cell.strip_density + 1e-4 {
+                            let new_cell = LatticeCell {
+                                spec_idx,
+                                members: fused,
+                                comb_w: cw,
+                                comb_h: ch,
+                                u,
+                                v,
+                                bulk_density,
+                                strip_density,
+                                top_shelf_h,
+                            };
+                            let specs = vec![(spec_idx, mult_per_cell), (g_idx, 1)];
+                            return Some((new_cell, specs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Finds a complementary horizontal lane split `[margin, split_y]` + `[split_y + safe_gap, W - margin]`
 /// pairing `spec_a` (bottom lane) with `spec_b` (top lane) to eliminate 150-250 mm lateral waste strips.
 /// Returns `Some((cell_a_idx, cell_b_idx, split_y, combined_fill))` if it beats solo fill by >= 4%.
@@ -2241,16 +2446,17 @@ fn find_best_horizontal_lane_split(
     let ref_a = cells_a.iter().find(|c| c.u.y.abs() <= 1e-9).unwrap_or(&cells_a[0]);
     let ref_b = cells_b.iter().find(|c| c.u.y.abs() <= 1e-9).unwrap_or(&cells_b[0]);
     let baseline_dens = 0.5 * (ref_a.strip_density + ref_b.strip_density);
+    let max_scan = if prefer_alt >= 12 { 8 } else { 6 };
 
     let mut cands: Vec<(f64, usize, usize, f64)> = Vec::new();
-    for (ia, ca) in cells_a.iter().take(6).enumerate() {
+    for (ia, ca) in cells_a.iter().take(max_scan).enumerate() {
         if ca.u.y.abs() > 1e-9 || ca.v.y <= 1.0 || ca.comb_h >= w_avail - safe_gap - 30.0 {
             continue;
         }
         // Solid area per unit X of 1 row of `ca` (`det = u.x * v.y` since `u.y == 0`)
         let row_solid_h_a = ca.bulk_density * ca.v.y;
         let max_ra = (((w_avail - ca.comb_h) / ca.v.y).floor() as usize + 1).clamp(1, 14);
-        for (ib, cb) in cells_b.iter().take(6).enumerate() {
+        for (ib, cb) in cells_b.iter().take(max_scan).enumerate() {
             if cb.u.y.abs() > 1e-9 || cb.v.y <= 1.0 || cb.comb_h >= w_avail - safe_gap - 30.0 {
                 continue;
             }
@@ -2267,7 +2473,11 @@ fn find_best_horizontal_lane_split(
                 let true_dens =
                     ((ra as f64) * row_solid_h_a + (rb as f64) * row_solid_h_b) / w_avail;
                 let (min_fill, min_gain) = if prefer_alt >= 12 {
-                    (0.85, 0.012)
+                    if baseline_dens < 0.805 {
+                        (0.83, 0.004)
+                    } else {
+                        (0.85, 0.012)
+                    }
                 } else {
                     (0.89, 0.028)
                 };
@@ -2327,7 +2537,7 @@ pub fn pack_lattice_for_n(
     // In 4 of 12 variants (`3, 7, 10, 11`), demote `quantity == 1` panels into free single-piece shelf/tail tuckers
     // so e.g. 150..180 mm tall single yokes/legs glide across the 180..240 mm top shelves above `q >= 2` bands!
     let tuck_q1_panels = has_multi_q_major && (variant % 4 == 3 || variant == 10 || variant == 17);
-    let tuck_slender_strips = variant >= 12 && variant % 4 == 0;
+    let tuck_slender_strips = variant >= 12 && (variant % 4 == 0 || (variant >= 20 && variant % 4 == 2));
 
     let mut is_arc_spec = vec![false; prep.pieces.len()];
     let mut lattice_specs = Vec::new();
@@ -2367,14 +2577,15 @@ pub fn pack_lattice_for_n(
     }
 
     // Order lattice bands: keep variants 0..11 bit-compatible with proven V6 orderings (strict non-regression!),
-    // while variants 12..19 explore finite-band dx ordering, ceiling-alternation, seam-nesting & 90-deg tail morph!
+    // variants 12..19 explore finite-band dx ordering, ceiling-alternation, seam-nesting & 90-deg tail morph,
+    // and variants >= 20 cycle all 8 orderings including Seam-Slope Matching (`order_mode == 7`).
     let est_w = prep.problem.width;
     let order_mode = if variant < 12 {
         variant % 6
     } else if variant < 20 {
         (variant - 12) % 7
     } else {
-        5
+        (variant - 20) % 8
     };
     match order_mode {
         0 | 1 => {
@@ -2429,6 +2640,52 @@ pub fn pack_lattice_for_n(
                 eff_b.partial_cmp(&eff_a).unwrap()
             });
         }
+        7 => {
+            // Seam-Slope Matching chain: pair adjacent bands with matching column tilt `v.x / v.y`
+            // so successive bands lock flush without 250-400 mm V-shaped inter-band gaps.
+            if lattice_specs.len() > 2 {
+                lattice_specs.sort_by(|&a, &b| {
+                    let ta = prep.pieces[a].area * (prep.problem.pieces[a].quantity as f64);
+                    let tb = prep.pieces[b].area * (prep.problem.pieces[b].quantity as f64);
+                    tb.partial_cmp(&ta).unwrap()
+                });
+                let slope_of = |s: usize| -> f64 {
+                    let c = &cells[s][0];
+                    if c.u.y.abs() <= 1e-9 && c.v.y > 1.0 {
+                        c.v.x / c.v.y
+                    } else {
+                        0.0
+                    }
+                };
+                let mut chained = Vec::with_capacity(lattice_specs.len());
+                let mut used_ch = vec![false; lattice_specs.len()];
+                chained.push(lattice_specs[0]);
+                used_ch[0] = true;
+                let mut cur_slope = slope_of(lattice_specs[0]);
+                for _ in 1..lattice_specs.len() {
+                    let mut best_i = None;
+                    let mut best_cost = f64::INFINITY;
+                    for (i, &cand_s) in lattice_specs.iter().enumerate() {
+                        if used_ch[i] {
+                            continue;
+                        }
+                        let sl = slope_of(cand_s);
+                        let cost = (sl - cur_slope).abs();
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_i = Some(i);
+                        }
+                    }
+                    if let Some(bi) = best_i {
+                        used_ch[bi] = true;
+                        let picked = lattice_specs[bi];
+                        cur_slope = slope_of(picked);
+                        chained.push(picked);
+                    }
+                }
+                lattice_specs = chained;
+            }
+        }
         _ => {
             // Deterministic hash shuffle for multi-worker diversity
             lattice_specs.sort_by_key(|&s| {
@@ -2481,6 +2738,113 @@ pub fn pack_lattice_for_n(
         lattice_specs.sort_by_key(|&s| depth[s]);
     }
     let mut consumed = vec![false; prep.pieces.len()];
+    let mut body_ceiling_y = w - margin;
+
+    // Selvedge Corridor Runner (variants >= 20, variant % 4 == 2):
+    // Reserve a clean continuous top strip along Y -> W for slender waistbands/straps (`<= 85 mm` tall)
+    // so major body panels align flush underneath without leaving dead 60-110 mm top ribbons!
+    if variant >= 20 && variant % 4 == 2 && !tuck_specs.is_empty() {
+        let mut corridor_specs: Vec<usize> = Vec::new();
+        let mut cand_protos: Vec<(usize, PlacedInstance)> = Vec::new();
+        for &sp in &tuck_specs {
+            if matches!(prep.problem.pieces[sp].shape, Shape::Circle { .. }) {
+                continue;
+            }
+            let pp = &prep.pieces[sp];
+            let mut best_flat: Option<(f64, PlacedInstance)> = None;
+            for &th in pp.candidate_angles.iter().take(8) {
+                let raw = build_instance(
+                    prep,
+                    sp,
+                    0,
+                    RigidTransform::around_pivot(th, pp.pivot, Vec2::ZERO),
+                );
+                let (mut norm, cw, ch) = normalize_cluster(vec![raw]);
+                if ch <= 82.0 && cw >= ch * 2.2 && cw <= max_sheet_len * 0.45 {
+                    if best_flat.as_ref().is_none_or(|(bh, _)| ch < *bh) {
+                        best_flat = Some((ch, norm.swap_remove(0)));
+                    }
+                }
+            }
+            if let Some((_, inst)) = best_flat {
+                corridor_specs.push(sp);
+                cand_protos.push((sp, inst));
+            }
+        }
+        if !corridor_specs.is_empty() {
+            let max_ch = cand_protos
+                .iter()
+                .map(|(_, p)| p.aabb.height())
+                .fold(0.0_f64, f64::max);
+            let total_run_w: f64 = cand_protos
+                .iter()
+                .map(|(sp, p)| {
+                    (p.aabb.width() + safe_gap) * ((n_sets * prep.problem.pieces[*sp].quantity) as f64)
+                })
+                .sum();
+            let need_rows = if total_run_w <= max_sheet_len - 2.0 * margin {
+                1usize
+            } else if total_run_w <= 2.0 * (max_sheet_len - 2.0 * margin) && max_ch * 2.0 + safe_gap <= 145.0 {
+                2usize
+            } else {
+                0usize
+            };
+            if need_rows > 0 {
+                let mut corr_insts: Vec<PlacedInstance> = Vec::new();
+                let mut row_idx = 0usize;
+                let mut cur_x = margin + 1e-4;
+                let mut ok_corr = true;
+                let mut cur_y_top = w - margin - 1e-4;
+                'corr_outer: for (sp, proto) in &cand_protos {
+                    let q_sp = prep.problem.pieces[*sp].quantity.max(1);
+                    let cnt = n_sets * q_sp;
+                    let ph = proto.aabb.height();
+                    let pw = proto.aabb.width();
+                    for copy_idx in 0..cnt {
+                        if cur_x + pw > max_sheet_len - margin {
+                            row_idx += 1;
+                            if row_idx >= need_rows {
+                                ok_corr = false;
+                                break 'corr_outer;
+                            }
+                            cur_x = margin + 1e-4;
+                            cur_y_top -= max_ch + safe_gap;
+                        }
+                        let mut inst = translate_instance(
+                            proto,
+                            (copy_idx / q_sp) + 1,
+                            Vec2::new(cur_x, cur_y_top - ph),
+                        );
+                        if !instance_inside_sheet_len(&inst, prep, max_sheet_len, margin, safe_gap) {
+                            ok_corr = false;
+                            break 'corr_outer;
+                        }
+                        cur_x = inst.aabb.max_x + safe_gap;
+                        inst.set_id = (copy_idx / q_sp) + 1;
+                        corr_insts.push(inst);
+                    }
+                }
+                if ok_corr && !corr_insts.is_empty() {
+                    let min_corr_y = corr_insts
+                        .iter()
+                        .map(|i| i.aabb.min_y)
+                        .fold(w - margin, f64::min);
+                    if min_corr_y > w - 155.0 {
+                        for inst in corr_insts {
+                            let id = placed.len();
+                            grid.upsert(id, inst.aabb);
+                            placed.push(inst);
+                        }
+                        for sp in &corridor_specs {
+                            consumed[*sp] = true;
+                        }
+                        tuck_specs.retain(|sp| !consumed[*sp]);
+                        body_ceiling_y = (min_corr_y - safe_gap).min(w - margin);
+                    }
+                }
+            }
+        }
+    }
 
     for (band_pos, &spec_idx) in lattice_specs.iter().enumerate() {
         if consumed[spec_idx] {
@@ -2495,19 +2859,50 @@ pub fn pack_lattice_for_n(
         let need = n_sets * q;
         let prev_max_x = layout_used_max_x(&placed);
 
-        // Option A (variants 12, 14, 16): Composite Pocket / Russian-Doll / Multi-Cavity / L-R Hetero Band
+        // Option A (variants 12, 14, 16..): Composite Pocket / PeerPair / Inter-Row Hourglass / L-R Hetero Band
         if use_hetero_pairs && !is_arc_spec[spec_idx] {
-            if let Some((hcell, included_specs)) = build_composite_pocket_lattice_cell(
+            let hetero_cand = build_composite_pocket_lattice_cell(
                 prep,
                 spec_idx,
                 &consumed,
                 &is_arc_spec,
                 safe_gap,
-            ) {
-                let total_need: usize = included_specs
-                    .iter()
-                    .map(|&(_, mult)| n_sets * q * mult)
-                    .sum();
+            )
+            .or_else(|| {
+                if variant >= 20 {
+                    build_peer_pair_lattice_cell(
+                        prep,
+                        cells,
+                        spec_idx,
+                        &consumed,
+                        &is_arc_spec,
+                        safe_gap,
+                    )
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if variant >= 20 {
+                    build_interrow_hourglass_cell(
+                        prep,
+                        cells,
+                        spec_idx,
+                        &consumed,
+                        &is_arc_spec,
+                        safe_gap,
+                        deadline,
+                    )
+                } else {
+                    None
+                }
+            });
+            if let Some((hcell, included_specs)) = hetero_cand {
+                let anchor_mult = included_specs
+                    .first()
+                    .map_or(1, |&(_, m)| m.max(1));
+                let cell_copies = (n_sets * q).div_ceil(anchor_mult);
+                let total_need = hcell.members.len() * cell_copies;
                 let ox = if prev_max_x > 1.0 {
                     (prev_max_x + safe_gap + 0.5).rem_euclid(hcell.u.x.max(1.0))
                 } else {
@@ -2538,8 +2933,10 @@ pub fn pack_lattice_for_n(
                         h_band.push(inst);
                     }
                 }
+                let cell_expected = (n_sets * q).div_ceil(anchor_mult);
                 let all_ok = included_specs.iter().all(|&(sp, mult)| {
-                    let expected = (n_sets * q * mult).min(n_sets * prep.problem.pieces[sp].quantity);
+                    let expected =
+                        (cell_expected * mult).min(n_sets * prep.problem.pieces[sp].quantity);
                     let max_def = (expected / 4).clamp(1, 6);
                     counts[sp] + max_def >= expected
                 });
@@ -2595,7 +2992,7 @@ pub fn pack_lattice_for_n(
                 if let Some((ia, ib, split_y, fill)) = find_best_horizontal_lane_split(
                     &cells[spec_idx],
                     &cells[other],
-                    w,
+                    body_ceiling_y + margin,
                     margin,
                     safe_gap,
                     variant.saturating_sub(8),
@@ -2646,7 +3043,7 @@ pub fn pack_lattice_for_n(
                     ox_b,
                     split_y + safe_gap + 1e-4,
                     split_y + safe_gap,
-                    w - margin,
+                    body_ceiling_y,
                     need_b,
                     max_sheet_len,
                     margin,
@@ -2817,9 +3214,10 @@ pub fn pack_lattice_for_n(
                 .iter()
                 .map(|m| m.aabb.max_y)
                 .fold(0.0_f64, f64::max);
-            let est_rows = (((w - 2.0 * margin) / vy).floor() as isize).max(0);
+            let eff_span = (body_ceiling_y - margin).max(1.0);
+            let est_rows = ((eff_span / vy).floor() as isize).max(0);
             let top_oy =
-                (w - margin - 1e-5 - top_m - (est_rows as f64) * vy).rem_euclid(vy) + margin;
+                (body_ceiling_y - 1e-5 - top_m - (est_rows as f64) * vy).rem_euclid(vy) + margin;
             // Alternate floor (`y = 0`) vs ceiling (`y = W`) alignment across bands so vertical remainder
             // ribbons don't accumulate 100% along `y = 1400..1500 mm`!
             let y_phases = if prefer_ceiling {
@@ -3350,7 +3748,9 @@ pub fn solve_from_cells(
             break;
         }
         if Instant::now() < deadline {
-            if let Some(tighter) = try_variants_for_n(prep, cells, best_n, full_vars, deadline) {
+            let cur_util = ((best_n as f64) * set_area) / prep.problem.sheet_area().max(1.0);
+            let polish_vars = if cur_util < 0.805 { 28 } else { full_vars };
+            if let Some(tighter) = try_variants_for_n(prep, cells, best_n, polish_vars, deadline) {
                 if best_layout.is_empty()
                     || layout_used_max_x(&tighter) < layout_used_max_x(&best_layout)
                 {

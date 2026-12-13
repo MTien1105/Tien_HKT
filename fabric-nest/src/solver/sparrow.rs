@@ -937,6 +937,60 @@ fn evacuate_right_tail_zero_loss(
     }
 }
 
+/// Vacates the rightmost window `[x_cut, ..]` of `base` and re-packs all vacated pieces
+/// (including any overhanging past `target_len`) inside `[0, target_len]` via `recreate_window_skyline`.
+fn try_window_skyline_repack(
+    prep: &PreparedProblem,
+    cells: &[Vec<crate::solver::lattice::LatticeCell>],
+    base: &[PlacedInstance],
+    target_len: f64,
+    deadline: Instant,
+) -> Option<Vec<PlacedInstance>> {
+    if base.is_empty() || Instant::now() + Duration::from_millis(60) >= deadline {
+        return None;
+    }
+    let cur_len = used_length(base);
+    for span in [1250.0_f64, 1850.0_f64] {
+        if Instant::now() + Duration::from_millis(45) >= deadline {
+            break;
+        }
+        let x_cut = (target_len - span).max(0.0).min(cur_len * 0.85);
+        let mut fixed_obs: Vec<PlacedInstance> = Vec::with_capacity(base.len());
+        let mut ruined: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, inst) in base.iter().enumerate() {
+            if inst.aabb.max_x <= x_cut {
+                fixed_obs.push(inst.clone());
+            } else {
+                ruined.push((i, inst.spec_idx, inst.set_id));
+            }
+        }
+        if ruined.is_empty() || ruined.len() > 85 {
+            continue;
+        }
+        for v_seed in 0..4usize {
+            let sub_dl = (Instant::now() + Duration::from_millis(85)).min(deadline);
+            if let Some(repacked) = crate::solver::strip_pack::recreate_window_skyline(
+                prep,
+                cells,
+                &fixed_obs,
+                &ruined,
+                x_cut,
+                target_len,
+                crate::solver::STAGE1_SAFE_GAP,
+                v_seed,
+                sub_dl,
+            ) {
+                let mut out = fixed_obs.clone();
+                out.extend(repacked.into_iter().map(|(_, inst)| inst));
+                if out.len() == base.len() {
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Short local Sparrow repair (200-500 ms) for near-valid Stage 1 / lattice layouts that have
 /// tiny (< 1 mm) gap grazes or slight right-edge overhang instead of rejecting them outright.
 pub fn repair_near_valid_layout(
@@ -952,10 +1006,27 @@ pub fn repair_near_valid_layout(
     let sheet_l = prep.problem.length;
     let repair_deadline = (Instant::now() + budget).min(hard_deadline);
     let mut insts = cand.to_vec();
+    let cur_len = used_length(&insts);
 
-    // Clamp any piece protruding slightly past `sheet_l` into `[0, sheet_l]` before local separation
+    if cur_len > sheet_l {
+        if let Some(repacked) = try_window_skyline_repack(prep, &[], &insts, sheet_l, repair_deadline) {
+            let sol = instances_to_solution(prep, &repacked);
+            let rep = verify_solution(&prep.problem, &sol);
+            if rep.valid && rep.n == n_target {
+                return Some((repacked, sol));
+            }
+        }
+    }
+
+    // Smoothly scale or clamp any piece protruding slightly past `sheet_l` into `[0, sheet_l]`
+    let scale_x = if cur_len > sheet_l && cur_len <= sheet_l * 1.02 {
+        (sheet_l - 2.0 * STAGE2_SHEET_MARGIN) / cur_len.max(1.0)
+    } else {
+        1.0
+    };
     for inst in &mut insts {
-        if inst.aabb.max_x > sheet_l - STAGE2_SHEET_MARGIN
+        if scale_x < 1.0
+            || inst.aabb.max_x > sheet_l - STAGE2_SHEET_MARGIN
             || inst.aabb.min_x < STAGE2_SHEET_MARGIN
             || inst.aabb.min_y < STAGE2_SHEET_MARGIN
             || inst.aabb.max_y > prep.problem.width - STAGE2_SHEET_MARGIN
@@ -967,7 +1038,7 @@ pub fn repair_near_valid_layout(
                 let tf = RigidTransform::around_pivot(
                     theta,
                     prep.pieces[spec_idx].pivot,
-                    Vec2::new(piv.x.clamp(lx, hx), piv.y.clamp(ly, hy)),
+                    Vec2::new((piv.x * scale_x).clamp(lx, hx), piv.y.clamp(ly, hy)),
                 );
                 *inst = build_instance(prep, spec_idx, inst.set_id, tf);
             }
@@ -983,9 +1054,9 @@ pub fn repair_near_valid_layout(
         }
     }
     let max_init_loss = if budget >= Duration::from_millis(350) {
-        96.0
+        260.0
     } else {
-        48.0
+        72.0
     };
     if state.total_raw_loss > max_init_loss {
         return None;
@@ -1044,6 +1115,264 @@ pub fn repair_near_valid_layout(
     None
 }
 
+/// Soft Tail-Append + Windowed Sparrow Repair:
+/// Takes a partial `next_set_id` append (`partial_insts` already valid + `unplaced_specs` that couldn't fit
+/// greedily with zero gap), places `unplaced_specs` at minimum-loss tail/cavity spots, and runs focused
+/// Sparrow separation primarily on colliding pieces and their tail neighbors (`>= tail_x_floor - 520 mm`),
+/// verifying strictly via `verify_solution` before returning.
+pub fn soft_append_tail_repair(
+    prep: &PreparedProblem,
+    partial_insts: &[PlacedInstance],
+    unplaced_specs: &[usize],
+    next_set_id: usize,
+    tail_x_floor: f64,
+    budget: Duration,
+    hard_deadline: Instant,
+) -> Option<Vec<PlacedInstance>> {
+    if partial_insts.is_empty()
+        || unplaced_specs.is_empty()
+        || next_set_id == 0
+        || Instant::now() + Duration::from_millis(80) >= hard_deadline
+    {
+        return None;
+    }
+    let sheet_l = prep.problem.length;
+    let sheet_w = prep.problem.width;
+    let repair_deadline = (Instant::now() + budget).min(hard_deadline);
+
+    let mut items = unplaced_specs.to_vec();
+    items.sort_by(|&a, &b| prep.pieces[b].area.total_cmp(&prep.pieces[a].area));
+
+    let mut base_insts = partial_insts.to_vec();
+    let start_idx = base_insts.len();
+    for &spec_idx in &items {
+        let pp = &prep.pieces[spec_idx];
+        let theta = pp.candidate_angles[0];
+        let (_lx, hx, ly, hy) =
+            valid_pivot_bounds(prep, spec_idx, theta, sheet_l).unwrap_or((50.0, sheet_l - 50.0, 50.0, sheet_w - 50.0));
+        let tf = RigidTransform::around_pivot(theta, pp.pivot, Vec2::new(hx, 0.5 * (ly + hy)));
+        base_insts.push(build_instance(prep, spec_idx, next_set_id, tf));
+    }
+
+    let mut state = LayoutState::new(prep, base_insts, sheet_l);
+    let total = state.instances.len();
+    for idx in start_idx..total {
+        state.grid.remove(idx);
+    }
+    state.recompute_all_losses(prep);
+
+    let mut rng = StdRng::seed_from_u64(0x7A11_B055 ^ (next_set_id as u64).wrapping_mul(0x9E37_79B9));
+    let mut sparse = Vec::with_capacity(24);
+    let mut cands_xy = Vec::with_capacity(36);
+    let tail_start = tail_x_floor.max(sheet_l - 1150.0).min(sheet_l * 0.82);
+
+    for (offset, &spec_idx) in items.iter().enumerate() {
+        let idx = start_idx + offset;
+        let pp = &prep.pieces[spec_idx];
+        state.grid.sample_sparsest_points(
+            sheet_l,
+            rng.gen_range(0..100_000) + idx * 31,
+            20,
+            &mut sparse,
+        );
+        cands_xy.clear();
+        cands_xy.extend_from_slice(&sparse);
+        for tx_i in 0..4 {
+            let fx = tail_start + (sheet_l - tail_start) * ((tx_i as f64 + 0.30) / 4.0);
+            for ty_i in 0..4 {
+                let fy = sheet_w * ((ty_i as f64 + 0.5) / 4.0);
+                cands_xy.push(Vec2::new(fx, fy));
+            }
+        }
+        let n_ang = pp.candidate_angles.len();
+        let try_ang = n_ang.min(10);
+        let mut best_tf = state.instances[idx].tf;
+        let mut best_raw = f64::INFINITY;
+        'ang_loop: for ai in 0..try_ang {
+            let theta = pp.candidate_angles[(ai + offset) % n_ang];
+            let Some((lx, hx, ly, hy)) = valid_pivot_bounds(prep, spec_idx, theta, sheet_l) else {
+                continue;
+            };
+            for &pt in &cands_xy {
+                let target = Vec2::new(pt.x.clamp(lx, hx), pt.y.clamp(ly, hy));
+                let tf = RigidTransform::around_pivot(theta, pp.pivot, target);
+                if let Some((raw, _)) = state.eval_piece_raw_bounded(prep, idx, tf, best_raw) {
+                    best_raw = raw;
+                    best_tf = tf;
+                    if raw == 0.0 {
+                        break 'ang_loop;
+                    }
+                }
+            }
+        }
+        let inst_mut = &mut state.instances[idx];
+        crate::solver::update_instance_in_place(inst_mut, prep, spec_idx, next_set_id, best_tf);
+        state.grid.upsert_precise(
+            idx,
+            inst_mut.aabb,
+            &inst_mut.edge_chunks[..(inst_mut.num_chunks as usize)],
+            &inst_mut.world_poly,
+        );
+    }
+    state.recompute_all_losses(prep);
+
+    let loss_cap = 140.0 + 28.0 * (items.len() as f64);
+    if state.total_raw_loss > loss_cap {
+        return None;
+    }
+
+    let freeze_x = (tail_x_floor - 520.0).max(0.0);
+    let mut step = 0usize;
+    let mut best_raw_soft = state.total_raw_loss;
+    let mut soft_stall = 0usize;
+    while Instant::now() < repair_deadline {
+        step += 1;
+        if state.total_raw_loss <= 1e-12
+            || (state.total_raw_loss <= 0.03 && step.is_multiple_of(12))
+        {
+            if state.total_raw_loss <= 1e-12 {
+                state.recompute_all_losses(prep);
+            }
+            if state.total_raw_loss <= 0.03 {
+                let sol = instances_to_solution(prep, &state.instances);
+                let rep = verify_solution(&prep.problem, &sol);
+                if rep.valid && rep.n == next_set_id {
+                    return Some(state.instances);
+                }
+            }
+        }
+        if state.total_raw_loss + 1e-5 < best_raw_soft {
+            best_raw_soft = state.total_raw_loss;
+            soft_stall = 0;
+        } else {
+            soft_stall += 1;
+        }
+        let Some(p_idx) = pick_colliding_piece(&state, &mut rng) else {
+            state.recompute_all_losses(prep);
+            if state.total_raw_loss <= 1e-12 {
+                let sol = instances_to_solution(prep, &state.instances);
+                let rep = verify_solution(&prep.problem, &sol);
+                if rep.valid && rep.n == next_set_id {
+                    return Some(state.instances);
+                }
+            }
+            break;
+        };
+        coordinate_descent_piece(prep, &mut state, p_idx, &mut rng);
+        if state.piece_raw[p_idx] > 0.0 && state.piece_raw[p_idx] <= 28.0 {
+            simplex_refine_piece(prep, &mut state, p_idx);
+        }
+        if step.is_multiple_of(4) && state.piece_raw[p_idx] > 0.0 {
+            try_neighbor_push(prep, &mut state, p_idx, &mut rng);
+        }
+        if step.is_multiple_of(12) && state.piece_raw[p_idx] > 6.0 {
+            state.grid.sample_sparsest_points(
+                sheet_l,
+                rng.gen_range(0..100_000) + step * 17,
+                16,
+                &mut sparse,
+            );
+            try_global_jump(prep, &mut state, p_idx, &sparse, &mut rng);
+        }
+        if soft_stall >= 28 {
+            soft_stall = 0;
+            // Ruin & recreate colliding tail neighborhood with unplaced-free evacuation
+            let hot_center = current_world_pivot(prep, &state.instances[p_idx]);
+            let mut ruined: Vec<(f64, usize)> = state
+                .instances
+                .iter()
+                .enumerate()
+                .filter_map(|(i, inst)| {
+                    if inst.aabb.max_x >= freeze_x || state.piece_raw[i] > 0.0 {
+                        let d = current_world_pivot(prep, inst).dist(hot_center);
+                        let bias = if state.piece_raw[i] > 0.0 { 0.3 } else { 1.0 };
+                        Some((d * bias, i))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            ruined.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let r_list: Vec<usize> = ruined.into_iter().take(10).map(|(_, i)| i).collect();
+            for &ri in &r_list {
+                state.grid.remove(ri);
+            }
+            state.recompute_all_losses(prep);
+            state.grid.sample_sparsest_points(sheet_l, rng.gen_range(0..100_000), 16, &mut sparse);
+            for &ri in &r_list {
+                if Instant::now() >= repair_deadline {
+                    let inst = &state.instances[ri];
+                    state.grid.upsert_precise(
+                        ri,
+                        inst.aabb,
+                        &inst.edge_chunks[..(inst.num_chunks as usize)],
+                        &inst.world_poly,
+                    );
+                    continue;
+                }
+                let sp = state.instances[ri].spec_idx;
+                let pp = &prep.pieces[sp];
+                let mut b_tf = state.instances[ri].tf;
+                let mut b_r = f64::INFINITY;
+                for (ai, &th) in pp.candidate_angles.iter().take(6).enumerate() {
+                    if let Some((lx, hx, ly, hy)) = valid_pivot_bounds(prep, sp, th, sheet_l) {
+                        for &pt in sparse.iter().take(8) {
+                            let tg = Vec2::new(
+                                (pt.x + rng.gen_range(-20.0..20.0)).clamp(lx, hx),
+                                (pt.y + rng.gen_range(-20.0..20.0)).clamp(ly, hy),
+                            );
+                            let tf = RigidTransform::around_pivot(th, pp.pivot, tg);
+                            if let Some((raw, _)) = state.eval_piece_raw_bounded(prep, ri, tf, b_r) {
+                                b_r = raw;
+                                b_tf = tf;
+                                if raw == 0.0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if b_r == 0.0 || ai >= 5 {
+                        break;
+                    }
+                }
+                state.move_piece(prep, ri, b_tf);
+                if state.piece_raw[ri] > 0.0 {
+                    coordinate_descent_piece(prep, &mut state, ri, &mut rng);
+                }
+            }
+            state.update_gls_weights(prep);
+        } else if step.is_multiple_of(18) {
+            let tail_cands: Vec<usize> = state
+                .instances
+                .iter()
+                .enumerate()
+                .filter_map(|(i, inst)| {
+                    if inst.aabb.max_x >= freeze_x && state.piece_raw[i] == 0.0 {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !tail_cands.is_empty() {
+                let nb = tail_cands[rng.gen_range(0..tail_cands.len())];
+                try_swap_escape(prep, &mut state, nb, &mut rng);
+            }
+            state.update_gls_weights(prep);
+        }
+    }
+
+    state.recompute_all_losses(prep);
+    if state.total_raw_loss <= 1e-12 {
+        let sol = instances_to_solution(prep, &state.instances);
+        let rep = verify_solution(&prep.problem, &sol);
+        if rep.valid && rep.n == next_set_id {
+            return Some(state.instances);
+        }
+    }
+    None
+}
+
 pub fn run_stage2_portfolio(
     prep: &PreparedProblem,
     lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
@@ -1069,8 +1398,11 @@ pub fn run_stage2_portfolio(
         }
 
         // Fast exact mixed-set Tail-Box & Cavity probe right after Left-Gravity compaction freed tail slack (from V9).
+        let prev_util_probe =
+            ((best_n as f64) * prep.problem.set_area()) / prep.problem.sheet_area().max(1.0);
         if best_n >= 1 && Instant::now() + Duration::from_millis(220) < deadline {
-            let tail_dl = (Instant::now() + Duration::from_millis(320)).min(deadline);
+            let tail_ms = if prev_util_probe < 0.805 { 750 } else { 360 };
+            let tail_dl = (Instant::now() + Duration::from_millis(tail_ms)).min(deadline);
             if let Some(appended) = crate::solver::constructive::try_append_sets_into_tail_and_cavities(
                 prep,
                 lattice_cells,
@@ -1486,7 +1818,7 @@ fn run_single_worker(
     let sheet_l = prep.problem.length;
 
     if kind == WorkerKind::CompressTarget {
-        run_compress_target_worker(prep, n_target, worker_id, rng, shared);
+        run_compress_target_worker(prep, lattice_cells, n_target, worker_id, rng, shared);
         return;
     }
 
@@ -2293,6 +2625,7 @@ fn run_compress_worker_until(
 /// Publishes immediately via `shared.try_publish_valid` the moment `used_length <= sheet_l`.
 fn run_compress_target_worker(
     prep: &PreparedProblem,
+    lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
     n_target: usize,
     worker_id: usize,
     rng: &mut StdRng,
@@ -2427,16 +2760,39 @@ fn run_compress_target_worker(
             }
         }
 
-        // Mode B: Alternate Frontier-Only StripShrink, Low-Density Band-Seam Squeeze, and
-        // Proportional X-Squeeze (including 1600 ms direct-snap to `sheet_l` when within 95 mm).
+        // Mode B: Alternate Tail-Window Skyline Repack, Band-Seam Squeeze, Frontier-Only, and Proportional X-Squeeze.
         let excess = (best_len - sheet_l).max(0.0);
-        let direct_snap = excess <= 95.0 && round.is_multiple_of(3);
+        if excess <= 185.0
+            && ((round == 1 && worker_id.is_multiple_of(2)) || round.is_multiple_of(4))
+            && !shared.should_stop()
+        {
+            let dl_win = (Instant::now() + Duration::from_millis(240)).min(shared.hard_deadline);
+            let try_len = if excess <= 95.0 { sheet_l } else { (best_len - 35.0).max(sheet_l) };
+            if let Some(repacked) = try_window_skyline_repack(prep, lattice_cells, &best, try_len, dl_win) {
+                let nl = used_length(&repacked);
+                if nl <= sheet_l + 1e-9 && shared.try_publish_valid(prep, &repacked, n_target) {
+                    return;
+                }
+                if nl + 0.05 < best_len {
+                    best = repacked;
+                    best_len = nl;
+                    best_mass = right_tail_mass(&best, best_len);
+                    shared.publish_shortest_target(best.clone(), sheet_l);
+                    mode_b_fails = 0;
+                    continue;
+                }
+            }
+        }
+        let direct_snap = excess <= 95.0 && round % 4 == 2;
+        let seam_snap = excess <= 65.0 && round % 4 == 1;
         let mode_b = if direct_snap {
-            2 // proportional x-squeeze straight to sheet_l
+            0 // proportional x-squeeze straight to sheet_l
+        } else if seam_snap {
+            2 // single band-seam shift straight to sheet_l
         } else {
             round % 3 // 0 => proportional mild, 1 => frontier_only, 2 => band-seam
         };
-        let target = if direct_snap {
+        let target = if direct_snap || seam_snap {
             sheet_l
         } else {
             let gentle = mode_b_fails >= 2;
@@ -2472,7 +2828,7 @@ fn run_compress_target_worker(
                     let tf = RigidTransform::around_pivot(inst.tf.theta, pp.pivot, p);
                     return build_instance(prep, inst.spec_idx, inst.set_id, tf);
                 }
-                if mode_b == 0 || direct_snap {
+                if mode_b == 0 {
                     let mut p = Vec2::new(piv.x * scale_x, piv.y);
                     if let Some((lx, hx, ly, hy)) =
                         valid_pivot_bounds(prep, inst.spec_idx, inst.tf.theta, target)
@@ -2550,19 +2906,21 @@ fn run_compress_target_worker(
                 state.recompute_all_losses(prep);
                 continue;
             };
-            state.grid.sample_sparsest_points(
-                state.active_length,
-                iter.wrapping_mul(31).wrapping_add(p_idx * 7),
-                12,
-                &mut sparse,
-            );
-            try_global_jump(prep, &mut state, p_idx, &sparse, rng);
+            if state.piece_raw[p_idx] > 10.0 {
+                state.grid.sample_sparsest_points(
+                    state.active_length,
+                    iter.wrapping_mul(31).wrapping_add(p_idx * 7),
+                    12,
+                    &mut sparse,
+                );
+                try_global_jump(prep, &mut state, p_idx, &sparse, rng);
+            }
             if state.piece_raw[p_idx] > 0.0 {
                 coordinate_descent_piece(prep, &mut state, p_idx, rng);
                 if state.piece_raw[p_idx] > 0.0 && state.piece_raw[p_idx] <= 24.0 {
                     simplex_refine_piece(prep, &mut state, p_idx);
                 }
-                if iter.is_multiple_of(14)
+                if iter.is_multiple_of(10)
                     && state.piece_raw[p_idx] > 0.0
                     && state.piece_raw[p_idx] <= 36.0
                 {
@@ -2571,7 +2929,7 @@ fn run_compress_target_worker(
             }
             if stall > 0 && stall.is_multiple_of(gls_period) {
                 state.update_gls_weights(prep);
-                if direct_snap && stall == gls_period * 3 {
+                if direct_snap || seam_snap {
                     ruin_and_recreate_hotspot(prep, &mut state, &mut sparse, rng, shared);
                     state.gls.decay(0.60);
                     state.recompute_all_losses(prep);
