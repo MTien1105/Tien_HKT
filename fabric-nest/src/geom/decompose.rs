@@ -162,6 +162,39 @@ pub fn triangles_penetration_depth(t1: &[Vec2; 3], t2: &[Vec2; 3]) -> f64 {
     }
 }
 
+/// Visvalingam-Whyatt area-based polygon decimation to at most `max_verts` vertices
+/// for coarse multi-resolution SAT overlap estimation during Stage 2 coarse separation.
+pub fn simplify_polygon_vw(pts: &[Vec2], max_verts: usize) -> Vec<Vec2> {
+    let target = max_verts.max(3);
+    if pts.len() <= target {
+        return pts.to_vec();
+    }
+    let mut cur = pts.to_vec();
+    while cur.len() > target {
+        let m = cur.len();
+        let mut best_idx = 0usize;
+        let mut best_area = f64::INFINITY;
+        for i in 0..m {
+            let prev = cur[(i + m - 1) % m];
+            let p = cur[i];
+            let next = cur[(i + 1) % m];
+            let area2 = (p - prev).cross(next - prev).abs();
+            if area2 < best_area {
+                best_area = area2;
+                best_idx = i;
+            }
+        }
+        cur.remove(best_idx);
+    }
+    let orig_area = polygon_signed_area(pts).abs();
+    let new_area = polygon_signed_area(&cur).abs();
+    if new_area > 1e-6 && (orig_area <= 1e-6 || (new_area >= 0.80 * orig_area && new_area <= 1.20 * orig_area)) {
+        cur
+    } else {
+        pts.to_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

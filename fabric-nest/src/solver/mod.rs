@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use crate::geom::decompose::triangulate_polygon;
+use crate::geom::decompose::{simplify_polygon_vw, triangulate_polygon};
 use crate::geom::distance::{
     build_edge_chunks, circle_circle_dist, circle_inside_sheet, polygon_circle_dist,
     polygon_inside_sheet, polygon_polygon_dist, polygon_polygon_dist_chunked_upto, EdgeChunk,
@@ -69,6 +69,8 @@ pub struct PreparedPiece {
     pub clean_poly: Vec<Vec2>,
     pub triangles: Vec<[Vec2; 3]>,
     pub tri_aabbs: Vec<Aabb>,
+    pub coarse_triangles: Vec<[Vec2; 3]>,
+    pub coarse_tri_aabbs: Vec<Aabb>,
     pub outer_surrogate: Option<Vec<Vec2>>,
     pub poles: PolesSoa,
     pub candidate_angles: Vec<f64>,
@@ -84,6 +86,7 @@ pub struct PreparedProblem {
     pub pieces: Vec<PreparedPiece>,
     pub pieces_per_set: usize,
     pub n_max_strict: usize,
+    pub has_coarse_polys: bool,
 }
 
 impl PreparedProblem {
@@ -119,6 +122,8 @@ impl PreparedProblem {
                         clean_poly: Vec::new(),
                         triangles: Vec::new(),
                         tri_aabbs: Vec::new(),
+                        coarse_triangles: Vec::new(),
+                        coarse_tri_aabbs: Vec::new(),
                         outer_surrogate: None,
                         poles,
                         candidate_angles,
@@ -143,6 +148,22 @@ impl PreparedProblem {
                                 max_y: t[0].y.max(t[1].y).max(t[2].y),
                             })
                             .collect();
+                        let (coarse_triangles, coarse_tri_aabbs) = if clean_poly.len() > 28 {
+                            let cpoly = simplify_polygon_vw(&clean_poly, 16);
+                            let ctris = triangulate_polygon(&cpoly);
+                            let caabbs: Vec<Aabb> = ctris
+                                .iter()
+                                .map(|t| Aabb {
+                                    min_x: t[0].x.min(t[1].x).min(t[2].x),
+                                    min_y: t[0].y.min(t[1].y).min(t[2].y),
+                                    max_x: t[0].x.max(t[1].x).max(t[2].x),
+                                    max_y: t[0].y.max(t[1].y).max(t[2].y),
+                                })
+                                .collect();
+                            (ctris, caabbs)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
                         let outer_surrogate = if clean_poly.len() > 28 {
                             Some(build_outer_surrogate(&clean_poly, 0.5005, 24))
                         } else {
@@ -170,6 +191,8 @@ impl PreparedProblem {
                             clean_poly,
                             triangles,
                             tri_aabbs,
+                            coarse_triangles,
+                            coarse_tri_aabbs,
                             outer_surrogate,
                             poles,
                             candidate_angles,
@@ -289,8 +312,20 @@ impl PreparedProblem {
                 });
                 if !cand_slots.is_empty() {
                     let total_saved: f64 = cand_slots.iter().map(|pm| pm.saved_area).sum();
-                    if total_saved > best_pms.0 {
-                        best_pms = (total_saved, cand_slots);
+                    // Best-fit weighting when many heterogeneous qty=1 pieces compete for cavities:
+                    // prefer tighter host cavities so small pieces don't steal giant cavities from large pieces.
+                    let score = if g_qty == 1 && h_qty == 1 && pieces.len() >= 6 {
+                        let h_hull = crate::geom::offset::convex_hull(&pieces[h_idx].clean_poly);
+                        let h_hull_area =
+                            crate::geom::polygon_signed_area(&h_hull).abs().max(pieces[h_idx].area);
+                        let pocket_budget = (h_hull_area - pieces[h_idx].area).max(pieces[g_idx].area);
+                        let tightness = (pieces[g_idx].area / pocket_budget).clamp(0.25, 1.0);
+                        total_saved * (0.35 + 0.65 * tightness)
+                    } else {
+                        total_saved
+                    };
+                    if score > best_pms.0 {
+                        best_pms = (score, cand_slots);
                     }
                 }
             }
@@ -371,11 +406,13 @@ impl PreparedProblem {
             }
         }
 
+        let has_coarse_polys = pieces.iter().any(|p| !p.coarse_triangles.is_empty());
         Self {
             problem,
             pieces,
             pieces_per_set,
             n_max_strict,
+            has_coarse_polys,
         }
     }
 }
@@ -772,12 +809,20 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     // --- STAGE 1C: Dedicated Uncontested Lattice Cell Synthesis + Multi-Band V7 Nesting ---
     // Running 1C with full Rayon threads before 1A prevents 4-vCPU starvation where 1C timed out mid-angle-sweep.
     let now_s1c = Instant::now();
-    let cell_cap = Duration::from_secs_f64((safe_secs * 0.085 * thread_scale).clamp(0.20, 7.20));
+    let (cell_cap, lat_pack_cap) = if safe_secs <= 3.5 {
+        (
+            Duration::from_secs_f64((safe_secs * 0.10 * thread_scale).clamp(0.18, 0.55)),
+            Duration::from_secs_f64((safe_secs * 0.14 * thread_scale).clamp(0.22, 0.70)),
+        )
+    } else {
+        (
+            Duration::from_secs_f64((safe_secs * 0.13 * thread_scale).clamp(0.45, 5.50)),
+            Duration::from_secs_f64((safe_secs * 0.17 * thread_scale).clamp(0.50, 6.80)),
+        )
+    };
     let lattice_cells =
         lattice::compute_all_lattice_cells(&prep, (now_s1c + cell_cap).min(deadline));
     let now_lat_pack = Instant::now();
-    let lat_pack_cap =
-        Duration::from_secs_f64((safe_secs * 0.125 * thread_scale).clamp(0.25, 8.20));
     let lattice_cand = lattice::solve_from_cells(
         &prep,
         &lattice_cells,
@@ -805,7 +850,11 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         && (best_n < 3 || cur_util < 0.865)
         && now_s1a + Duration::from_millis(100) < deadline
     {
-        let s1a_cap = Duration::from_secs_f64((safe_secs * 0.09 * thread_scale).clamp(0.20, 2.80));
+        let s1a_cap = if best_n >= 3 && cur_util >= 0.65 {
+            Duration::from_secs_f64((safe_secs * 0.035 * thread_scale).clamp(0.18, 0.60))
+        } else {
+            Duration::from_secs_f64((safe_secs * 0.09 * thread_scale).clamp(0.20, 2.80))
+        };
         let tiling_deadline = (now_s1a + s1a_cap).min(deadline);
         let tiling_candidates: Vec<Vec<PlacedInstance>> = [0usize, 1, 2, 3]
             .par_iter()
@@ -825,10 +874,13 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     // --- STAGE 1B: Parallel Global Multi-Set Constructive Packing ---
     let now_after_tiling = Instant::now();
     if best_n < prep.n_max_strict && now_after_tiling + Duration::from_millis(120) < deadline {
-        let s1b_cap = if best_n >= 3 && safe_secs >= 8.0 {
+        let cur_util_1b = ((best_n as f64) * problem.set_area()) / problem.sheet_area().max(1.0);
+        let s1b_cap = if best_n >= 3 && cur_util_1b >= 0.65 && safe_secs >= 8.0 {
+            Duration::from_secs_f64((safe_secs * 0.045).clamp(0.25, 0.85))
+        } else if best_n >= 3 && safe_secs >= 8.0 {
             Duration::from_secs_f64((safe_secs * 0.18).clamp(0.85, 2.6))
         } else {
-            Duration::from_secs_f64((safe_secs * 0.34).clamp(0.65, 4.2))
+            Duration::from_secs_f64((safe_secs * 0.24).clamp(0.35, 2.4))
         };
         let s1_deadline = (now_after_tiling + s1b_cap).min(deadline);
         let s1b_floor = best_n.saturating_sub(1);

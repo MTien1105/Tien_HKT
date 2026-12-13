@@ -110,6 +110,16 @@ pub fn sheet_boundary_loss(
 /// - `raw_pair_loss == 0.0` IF AND ONLY IF exact Euclidean distance >= `STAGE2_SAFE_GAP` (`1.0005 mm`).
 /// - Strictly monotonic across both the `(0, g_safe)` gap zone AND deep interior / sharp-tip overlap (`d == 0`).
 pub fn raw_pair_loss(a: &PlacedInstance, b: &PlacedInstance, prep: &PreparedProblem) -> f64 {
+    raw_pair_loss_mode(a, b, prep, false)
+}
+
+#[inline]
+pub fn raw_pair_loss_mode(
+    a: &PlacedInstance,
+    b: &PlacedInstance,
+    prep: &PreparedProblem,
+    coarse: bool,
+) -> f64 {
     if !a.aabb.expanded(STAGE2_SAFE_GAP).intersects(b.aabb) {
         return 0.0;
     }
@@ -120,7 +130,7 @@ pub fn raw_pair_loss(a: &PlacedInstance, b: &PlacedInstance, prep: &PreparedProb
     // Fast-path: if strictly interior inscribed poles already overlap (gap = 0.0),
     // then `exact_instances_dist == 0.0` is 100% mathematically guaranteed — skip O(V^2) edge distance!
     if pole_pen > 0.0 && a.world_poles.violates_gap(&b.world_poles, 0.0) {
-        let geom_pen = geometric_overlap_depth(a, b, prep);
+        let geom_pen = geometric_overlap_depth_mode(a, b, prep, coarse);
         return STAGE2_SAFE_GAP + 0.45 * pole_pen + geom_pen;
     }
 
@@ -132,8 +142,8 @@ pub fn raw_pair_loss(a: &PlacedInstance, b: &PlacedInstance, prep: &PreparedProb
         return (STAGE2_SAFE_GAP - d) + 0.35 * pole_pen;
     }
 
-    // `d == 0.0`: interiors touch or overlap! Combine Poles depth + exact geometric penetration outside Poles.
-    let geom_pen = geometric_overlap_depth(a, b, prep);
+    // `d == 0.0`: interiors touch or overlap! Combine Poles depth + exact/coarse geometric penetration.
+    let geom_pen = geometric_overlap_depth_mode(a, b, prep, coarse);
     STAGE2_SAFE_GAP + 0.45 * pole_pen + geom_pen
 }
 
@@ -151,7 +161,18 @@ fn tri_aabb(t: &[crate::geom::Vec2; 3]) -> Aabb {
     }
 }
 
+#[allow(dead_code)]
+#[inline]
 fn geometric_overlap_depth(a: &PlacedInstance, b: &PlacedInstance, prep: &PreparedProblem) -> f64 {
+    geometric_overlap_depth_mode(a, b, prep, false)
+}
+
+fn geometric_overlap_depth_mode(
+    a: &PlacedInstance,
+    b: &PlacedInstance,
+    prep: &PreparedProblem,
+    coarse: bool,
+) -> f64 {
     match (
         &prep.problem.pieces[a.spec_idx].shape,
         &prep.problem.pieces[b.spec_idx].shape,
@@ -176,13 +197,21 @@ fn geometric_overlap_depth(a: &PlacedInstance, b: &PlacedInstance, prep: &Prepar
                 return 0.0;
             }
 
-            // Local-space AABB pre-pruning + stack-chunked exact triangle SAT:
-            // skips ~80% of vertex transforms while preserving exact concave pocket gradients.
+            // Local-space AABB pre-pruning + stack-chunked triangle SAT (coarse <= 14 tris in coarse phase,
+            // exact full ear-clipped triangles in fine phase).
             let local_inter_b = b.tf.inverse_aabb(inter);
-            let tris_a = &prep.pieces[a.spec_idx].triangles;
-            let boxes_a = &prep.pieces[a.spec_idx].tri_aabbs;
-            let tris_b = &prep.pieces[b.spec_idx].triangles;
-            let boxes_b = &prep.pieces[b.spec_idx].tri_aabbs;
+            let pa = &prep.pieces[a.spec_idx];
+            let pb = &prep.pieces[b.spec_idx];
+            let (tris_a, boxes_a) = if coarse && !pa.coarse_triangles.is_empty() {
+                (&pa.coarse_triangles, &pa.coarse_tri_aabbs)
+            } else {
+                (&pa.triangles, &pa.tri_aabbs)
+            };
+            let (tris_b, boxes_b) = if coarse && !pb.coarse_triangles.is_empty() {
+                (&pb.coarse_triangles, &pb.coarse_tri_aabbs)
+            } else {
+                (&pb.triangles, &pb.tri_aabbs)
+            };
             let mut sum_sat = 0.0;
             let mut tb_buf = [([crate::geom::Vec2::ZERO; 3], Aabb::EMPTY); 64];
 
@@ -425,6 +454,73 @@ impl LayoutState {
         for k in 0..self.cand_buf.len() {
             let j = self.cand_buf[k];
             let pl = raw_pair_loss(&self.scratch, &self.instances[j], prep);
+            if pl > 0.0 {
+                raw += pl;
+                weighted += pl * self.gls.get(idx, j);
+                if weighted >= cutoff_w {
+                    return None;
+                }
+            }
+        }
+        Some((raw, weighted))
+    }
+
+    /// Coarse multi-resolution evaluation (uses `<= 16`-vertex decimated triangles for deep overlaps).
+    #[inline]
+    pub fn eval_piece_at_coarse(
+        &mut self,
+        prep: &PreparedProblem,
+        idx: usize,
+        tf: RigidTransform,
+    ) -> (f64, f64) {
+        self.evals += 1;
+        let spec_idx = self.instances[idx].spec_idx;
+        let set_id = self.instances[idx].set_id;
+        update_instance_in_place(&mut self.scratch, prep, spec_idx, set_id, tf);
+
+        let b_loss = sheet_boundary_loss(&self.scratch, prep, self.active_length);
+        let mut raw = b_loss;
+        let mut weighted = b_loss * 2.0;
+
+        self.grid
+            .query(self.scratch.aabb.expanded(STAGE2_SAFE_GAP), idx, &mut self.cand_buf);
+        for k in 0..self.cand_buf.len() {
+            let j = self.cand_buf[k];
+            let pl = raw_pair_loss_mode(&self.scratch, &self.instances[j], prep, true);
+            if pl > 0.0 {
+                raw += pl;
+                weighted += pl * self.gls.get(idx, j);
+            }
+        }
+        (raw, weighted)
+    }
+
+    /// Coarse branch-and-bound evaluation aborting immediately (`None`) once `weighted >= cutoff_w`.
+    #[inline]
+    pub fn eval_piece_at_bounded_coarse(
+        &mut self,
+        prep: &PreparedProblem,
+        idx: usize,
+        tf: RigidTransform,
+        cutoff_w: f64,
+    ) -> Option<(f64, f64)> {
+        self.evals += 1;
+        let spec_idx = self.instances[idx].spec_idx;
+        let set_id = self.instances[idx].set_id;
+        update_instance_in_place(&mut self.scratch, prep, spec_idx, set_id, tf);
+
+        let b_loss = sheet_boundary_loss(&self.scratch, prep, self.active_length);
+        let mut raw = b_loss;
+        let mut weighted = b_loss * 2.0;
+        if weighted >= cutoff_w {
+            return None;
+        }
+
+        self.grid
+            .query(self.scratch.aabb.expanded(STAGE2_SAFE_GAP), idx, &mut self.cand_buf);
+        for k in 0..self.cand_buf.len() {
+            let j = self.cand_buf[k];
+            let pl = raw_pair_loss_mode(&self.scratch, &self.instances[j], prep, true);
             if pl > 0.0 {
                 raw += pl;
                 weighted += pl * self.gls.get(idx, j);

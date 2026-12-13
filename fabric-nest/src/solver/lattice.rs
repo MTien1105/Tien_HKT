@@ -190,18 +190,18 @@ fn verify_lattice_basis(
     if members.len() == 2 && instances_violate_gap(&members[0], &members[1], prep, safe_gap) {
         return false;
     }
-    let diam = comb_w.hypot(comb_h) + safe_gap + 1.0;
-    let i_max = ((diam * v.norm()) / det).ceil() as isize + 1;
-    let j_max = ((diam * u.norm()) / det).ceil() as isize + 1;
-    if i_max > 14 || j_max > 14 {
+    let wx = comb_w + safe_gap + 0.5;
+    let wy = comb_h + safe_gap + 0.5;
+    let i_max = ((wx * v.y.abs() + wy * v.x.abs()) / det).ceil() as isize + 1;
+    let j_max = ((wx * u.y.abs() + wy * u.x.abs()) / det).ceil() as isize + 1;
+    if i_max > 32 || j_max > 32 {
         return false;
     }
-    let diam_sq = diam * diam;
     for j in 0..=j_max {
         let i_start = if j == 0 { 1 } else { -i_max };
         for i in i_start..=i_max {
             let delta = u * (i as f64) + v * (j as f64);
-            if delta.norm_sq() > diam_sq {
+            if delta.x.abs() > wx || delta.y.abs() > wy {
                 continue;
             }
             if groups_violate(members, members, delta, prep, safe_gap) {
@@ -337,8 +337,9 @@ fn fit_lattice_cell(
             prep,
             safe_gap,
         )?;
-        let mut row_obs = Vec::with_capacity(members.len() * 5);
-        for k in -2..=2isize {
+        let k_span = (((comb_w + safe_gap) / ux.max(1.0)).ceil() as isize + 1).clamp(2, 12);
+        let mut row_obs = Vec::with_capacity(members.len() * (2 * k_span as usize + 1));
+        for k in -k_span..=k_span {
             let d = Vec2::new((k as f64) * ux, 0.0);
             for m in &members {
                 row_obs.push(translate_instance(m, 0, d));
@@ -400,8 +401,9 @@ fn fit_lattice_cell(
             prep,
             safe_gap,
         )?;
-        let mut col_obs = Vec::with_capacity(members.len() * 5);
-        for k in -2..=2isize {
+        let k_span = (((comb_h + safe_gap) / vy.max(1.0)).ceil() as isize + 1).clamp(2, 12);
+        let mut col_obs = Vec::with_capacity(members.len() * (2 * k_span as usize + 1));
+        for k in -k_span..=k_span {
             let d = Vec2::new(0.0, (k as f64) * vy);
             for m in &members {
                 col_obs.push(translate_instance(m, 0, d));
@@ -1005,11 +1007,21 @@ pub fn best_cells_for_spec(
         let (members, cw, ch) = normalize_cluster(vec![p0]);
         let d = 2.0 * (*radius) + safe_gap;
         let h_hex = d * 0.866_025_403_784_438_7;
-        let bases = [
+        let mut bases: Vec<(Vec2, Vec2)> = vec![
             (Vec2::new(d, 0.0), Vec2::new(0.5 * d, h_hex)),
             (Vec2::new(h_hex, 0.5 * d), Vec2::new(0.0, d)),
             (Vec2::new(d, 0.0), Vec2::new(0.0, d)),
         ];
+        // Also probe rotated hexagonal lattice orientations (10, 15, 20 deg) so circle strips
+        // can capture extra vertical rows across W = 1500 mm.
+        for deg in [10.0_f64, 15.0, 20.0] {
+            let rad = deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let rot = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y);
+            let u_r = rot(Vec2::new(d, 0.0));
+            let v_r = rot(Vec2::new(0.5 * d, h_hex));
+            bases.push((u_r, v_r));
+        }
         let mut cells = Vec::new();
         for (u, v) in bases {
             if verify_lattice_basis(&members, cw, ch, u, v, prep, safe_gap) {
@@ -1143,9 +1155,9 @@ pub fn best_cells_for_spec(
     let is_distinct = |cand: &LatticeCell, picked: &[LatticeCell]| -> bool {
         !picked.iter().any(|p| {
             p.members.len() == cand.members.len()
-                && (p.u.x - cand.u.x).abs() < 2.5
-                && (p.v.y - cand.v.y).abs() < 2.5
-                && (p.comb_w - cand.comb_w).abs() < 8.0
+                && (p.u.x - cand.u.x).abs() < 3.0
+                && (p.v.y - cand.v.y).abs() < 3.0
+                && (p.comb_w - cand.comb_w).abs() < 8.5
         })
     };
 
@@ -1207,7 +1219,7 @@ pub fn compute_all_lattice_cells(
 ) -> Vec<Vec<LatticeCell>> {
     (0..prep.pieces.len())
         .into_par_iter()
-        .map(|spec_idx| best_cells_for_spec(prep, spec_idx, 8, deadline))
+        .map(|spec_idx| best_cells_for_spec(prep, spec_idx, 10, deadline))
         .collect()
 }
 
@@ -1977,12 +1989,12 @@ fn build_composite_pocket_lattice_cell(
             return None;
         }
         let q_g = prep.problem.pieces[g].quantity;
-        if q_g == 0 || !q_g.is_multiple_of(q_h) {
+        if q_g < q_h {
             return None;
         }
-        let mult = q_g / q_h;
         let max_s = prep.pieces[g].pocket_slots.len().max(1);
-        if mult >= 1 && mult <= max_s {
+        let mult = (q_g / q_h).min(max_s);
+        if mult >= 1 {
             Some(pm.clone())
         } else {
             None
@@ -2022,16 +2034,16 @@ fn build_composite_pocket_lattice_cell(
                 continue;
             }
             let q_g = prep.problem.pieces[g].quantity;
-            if q_g == 0 || !q_g.is_multiple_of(q_h) {
+            if q_g < q_h {
                 continue;
             }
-            let mult = q_g / q_h;
             let slots = if !prep.pieces[g].pocket_slots.is_empty() {
                 &prep.pieces[g].pocket_slots[..]
             } else {
                 std::slice::from_ref(pm0)
             };
-            if mult == 0 || mult > slots.len() {
+            let mult = (q_g / q_h).min(slots.len());
+            if mult == 0 {
                 continue;
             }
 
@@ -2088,11 +2100,11 @@ fn build_composite_pocket_lattice_cell(
     }
     let c_h = fit_lattice_cell(h_idx, norm_members.clone(), cw, ch, true, prep, safe_gap);
     let c_v = if ch <= prep.problem.width * 0.65 {
-        fit_lattice_cell(h_idx, norm_members, cw, ch, false, prep, safe_gap)
+        fit_lattice_cell(h_idx, norm_members.clone(), cw, ch, false, prep, safe_gap)
     } else {
         None
     };
-    let best = match (c_h, c_v) {
+    let mut best = match (c_h, c_v) {
         (Some(a), Some(b)) => {
             if a.strip_density >= b.strip_density {
                 Some(a)
@@ -2103,7 +2115,111 @@ fn build_composite_pocket_lattice_cell(
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
-    }?;
+    };
+
+    // 2-Cluster 180-degree docking (e.g. U_BIG+C_IN or HOOK+BLOCK back-to-back / mouth-to-mouth):
+    if norm_members.len() <= 4
+        && norm_members
+            .iter()
+            .all(|m| angle_allowed(prep, (m.tf.theta + PI).rem_euclid(TAU)))
+    {
+        let rot_raw: Vec<PlacedInstance> = norm_members
+            .iter()
+            .map(|m| {
+                let pp = &prep.pieces[m.spec_idx];
+                let new_c = Vec2::new(-m.world_center.x, -m.world_center.y);
+                let new_th = (m.tf.theta + PI).rem_euclid(TAU);
+                build_instance(
+                    prep,
+                    m.spec_idx,
+                    0,
+                    RigidTransform::around_pivot(new_th, pp.pivot, new_c),
+                )
+            })
+            .collect();
+        let (rot_norm, _, _) = normalize_cluster(rot_raw);
+        let sheet_w = prep.problem.width;
+        let mut best_pair: Option<(f64, Vec<PlacedInstance>)> = None;
+        for step in 0..7 {
+            let frac = (step as f64 / 6.0) - 0.5;
+            // Vertical docking candidate
+            let dx_v = frac * 0.85 * cw;
+            let shifted_v: Vec<PlacedInstance> = rot_norm
+                .iter()
+                .map(|m| translate_instance(m, 0, Vec2::new(dx_v, 0.0)))
+                .collect();
+            if let Some(dy) = min_clear_shift(
+                &norm_members,
+                &shifted_v,
+                Vec2::new(0.0, 1.0),
+                -0.80 * ch,
+                ch + safe_gap + 0.5,
+                prep,
+                safe_gap,
+            ) {
+                let mut combined = norm_members.clone();
+                combined.extend(
+                    shifted_v
+                        .into_iter()
+                        .map(|m| translate_instance(&m, 0, Vec2::new(0.0, dy))),
+                );
+                let (cm, pcw, pch) = normalize_cluster(combined);
+                if pch <= sheet_w - 2e-4 {
+                    let box_a = pcw * pch;
+                    if best_pair.as_ref().is_none_or(|(ba, _)| box_a < *ba) {
+                        best_pair = Some((box_a, cm));
+                    }
+                }
+            }
+            // Horizontal docking candidate
+            let dy_h = frac * 0.85 * ch;
+            let shifted_h: Vec<PlacedInstance> = rot_norm
+                .iter()
+                .map(|m| translate_instance(m, 0, Vec2::new(0.0, dy_h)))
+                .collect();
+            if let Some(dx) = min_clear_shift(
+                &norm_members,
+                &shifted_h,
+                Vec2::new(1.0, 0.0),
+                -0.80 * cw,
+                cw + safe_gap + 0.5,
+                prep,
+                safe_gap,
+            ) {
+                let mut combined = norm_members.clone();
+                combined.extend(
+                    shifted_h
+                        .into_iter()
+                        .map(|m| translate_instance(&m, 0, Vec2::new(dx, 0.0))),
+                );
+                let (cm, pcw, pch) = normalize_cluster(combined);
+                if pch <= sheet_w - 2e-4 {
+                    let box_a = pcw * pch;
+                    if best_pair.as_ref().is_none_or(|(ba, _)| box_a < *ba) {
+                        best_pair = Some((box_a, cm));
+                    }
+                }
+            }
+        }
+        if let Some((_, pair_members)) = best_pair {
+            let (pm, pcw, pch) = normalize_cluster(pair_members);
+            for horiz in [true, false] {
+                if !horiz && pch > sheet_w * 0.65 {
+                    continue;
+                }
+                if let Some(cand) = fit_lattice_cell(h_idx, pm.clone(), pcw, pch, horiz, prep, safe_gap) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| cand.strip_density > b.strip_density + 1e-5)
+                    {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    let best = best?;
     Some((best, included_specs))
 }
 
@@ -2150,7 +2266,12 @@ fn find_best_horizontal_lane_split(
                 let span_fill = (ha + hb) / w_avail;
                 let true_dens =
                     ((ra as f64) * row_solid_h_a + (rb as f64) * row_solid_h_b) / w_avail;
-                if span_fill >= 0.89 && true_dens > baseline_dens + 0.028 {
+                let (min_fill, min_gain) = if prefer_alt >= 12 {
+                    (0.85, 0.012)
+                } else {
+                    (0.89, 0.028)
+                };
+                if span_fill >= min_fill && true_dens > baseline_dens + min_gain {
                     let split_y = margin + ha + 0.25;
                     cands.push((true_dens, ia, ib, split_y));
                 }
@@ -2161,7 +2282,8 @@ fn find_best_horizontal_lane_split(
         return None;
     }
     cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-    let pick = prefer_alt % cands.len().min(3);
+    let pick_cap = if prefer_alt >= 12 { 6 } else { 3 };
+    let pick = prefer_alt % cands.len().min(pick_cap);
     let (fill, ia, ib, split_y) = cands[pick];
     Some((ia, ib, split_y, fill))
 }
@@ -2249,8 +2371,10 @@ pub fn pack_lattice_for_n(
     let est_w = prep.problem.width;
     let order_mode = if variant < 12 {
         variant % 6
-    } else {
+    } else if variant < 20 {
         (variant - 12) % 7
+    } else {
+        5
     };
     match order_mode {
         0 | 1 => {
@@ -2382,7 +2506,7 @@ pub fn pack_lattice_for_n(
             ) {
                 let total_need: usize = included_specs
                     .iter()
-                    .map(|&(s, _)| n_sets * prep.problem.pieces[s].quantity)
+                    .map(|&(_, mult)| n_sets * q * mult)
                     .sum();
                 let ox = if prev_max_x > 1.0 {
                     (prev_max_x + safe_gap + 0.5).rem_euclid(hcell.u.x.max(1.0))
@@ -2414,10 +2538,10 @@ pub fn pack_lattice_for_n(
                         h_band.push(inst);
                     }
                 }
-                let all_ok = included_specs.iter().all(|&(sp, _)| {
-                    let sp_need = n_sets * prep.problem.pieces[sp].quantity;
-                    let max_def = (sp_need / 4).clamp(1, 6);
-                    counts[sp] + max_def >= sp_need
+                let all_ok = included_specs.iter().all(|&(sp, mult)| {
+                    let expected = (n_sets * q * mult).min(n_sets * prep.problem.pieces[sp].quantity);
+                    let max_def = (expected / 4).clamp(1, 6);
+                    counts[sp] + max_def >= expected
                 });
                 if all_ok {
                     slide_band_left(
@@ -2640,13 +2764,38 @@ pub fn pack_lattice_for_n(
 
         let max_cells_try = cells[spec_idx].len().min(if total_pieces > 550 { 2 } else { 3 });
         let prefer_ceiling = variant >= 12 && ((band_pos + variant) % 2 == 1);
+        let n_cells = cells[spec_idx].len();
         for ci in 0..max_cells_try {
-            let pick_idx = if prefer_bulk_cell && cells[spec_idx].len() > 1 {
-                (cells[spec_idx].len() - 1 - ci) % cells[spec_idx].len()
-            } else if variant >= 12 {
-                (ci + variant + band_pos) % cells[spec_idx].len()
+            let pick_idx = if variant < 12 {
+                if prefer_bulk_cell && n_cells > 1 {
+                    (n_cells - 1 - ci) % n_cells
+                } else {
+                    ci
+                }
+            } else if variant < 20 {
+                if variant % 2 == 1 && n_cells > 1 {
+                    (n_cells - 1 - ci) % n_cells
+                } else {
+                    match ci {
+                        0 => 0,
+                        1 if n_cells > 1 => n_cells - 1,
+                        _ => (1 + variant + band_pos) % n_cells,
+                    }
+                }
+            } else if variant.is_multiple_of(3) {
+                match ci {
+                    0 => n_cells - 1,
+                    1 if n_cells > 1 => n_cells - 2,
+                    _ => 0,
+                }
+            } else if variant % 3 == 1 {
+                match ci {
+                    0 => 0,
+                    1 if n_cells > 1 => 1,
+                    _ => n_cells - 1,
+                }
             } else {
-                ci
+                (ci + variant + band_pos) % n_cells
             };
             let cell = &cells[spec_idx][pick_idx];
             let ux = cell.u.x.max(1.0);
@@ -2734,15 +2883,22 @@ pub fn pack_lattice_for_n(
         let orig_full_len = band_insts.len();
 
         // Partial-column straggler trim + 90-deg Tail Morphing trigger:
-        // Eliminates whole-column X jumps caused by 1..=7 remainder pieces at the end of a band.
+        // Eliminates whole-column X jumps caused by remainder pieces at the end of a band.
+        // In Wave-2/3 odd variants (`variant >= 20 && variant % 2 == 1`), aggressively trim up to
+        // half a column so small-n multi-type sets merge partial columns densely via `tuck_piece_leftmost`!
         let trim_all_cols = variant % 3 == 1 || variant >= 14;
-        if (trim_stragglers || trim_all_cols) && band_insts.len() == need && need >= 5 {
-            let max_r = if trim_all_cols {
+        let aggressive_trim = variant >= 20 && variant % 2 == 1;
+        if (trim_stragglers || trim_all_cols) && band_insts.len() == need && need >= 4 {
+            let max_r = if aggressive_trim {
+                (need / 2).clamp(2, 9).min(need - 1)
+            } else if trim_all_cols {
                 (need / 4).clamp(2, 7).min(need - 2)
             } else {
                 3usize.min(need - 2)
             };
-            let jump_thresh = if trim_all_cols {
+            let jump_thresh = if aggressive_trim {
+                (0.34 * band_ux).max(95.0)
+            } else if trim_all_cols {
                 (0.42 * band_ux).max(105.0)
             } else {
                 (0.52 * band_ux).max(140.0)
@@ -2991,27 +3147,27 @@ pub fn pack_lattice_for_n(
     }
 }
 
-fn try_variants_for_n(
+fn try_variant_range_for_n(
     prep: &PreparedProblem,
     cells: &[Vec<LatticeCell>],
     n_sets: usize,
-    num_variants: usize,
+    v_start: usize,
+    v_end: usize,
+    abort_on_first: bool,
     deadline: Instant,
 ) -> Option<Vec<PlacedInstance>> {
-    if Instant::now() >= deadline {
+    if Instant::now() >= deadline || v_start >= v_end {
         return None;
     }
     let sheet_l = prep.problem.length;
     let found = AtomicBool::new(false);
-    // Do NOT abort sibling variants when one succeeds if piece count is moderate: keeping the shortest `used_max_x`
-    // gives Stage 2 dramatically more right-tail slack! Only early-abort above 700 pieces to save CPU.
-    let abort_ref = if n_sets * prep.pieces_per_set > 700 {
+    let abort_ref = if abort_on_first || n_sets * prep.pieces_per_set > 700 {
         Some(&found)
     } else {
         None
     };
 
-    let cands: Vec<Vec<PlacedInstance>> = (0..num_variants)
+    let cands: Vec<Vec<PlacedInstance>> = (v_start..v_end)
         .into_par_iter()
         .filter_map(|v| {
             let res = pack_lattice_for_n(prep, cells, n_sets, sheet_l, v, abort_ref, deadline);
@@ -3025,6 +3181,16 @@ fn try_variants_for_n(
     cands
         .into_iter()
         .min_by(|a, b| layout_used_max_x(a).partial_cmp(&layout_used_max_x(b)).unwrap())
+}
+
+fn try_variants_for_n(
+    prep: &PreparedProblem,
+    cells: &[Vec<LatticeCell>],
+    n_sets: usize,
+    num_variants: usize,
+    deadline: Instant,
+) -> Option<Vec<PlacedInstance>> {
+    try_variant_range_for_n(prep, cells, n_sets, 0, num_variants, false, deadline)
 }
 
 /// Searches for the highest valid `n` (with minimum `used_max_x`) across V7's 20 lattice band variants
@@ -3106,7 +3272,8 @@ pub fn solve_from_cells(
     }
 
     // Polish winning `best_n` across all 20 V7 variants (row-seam nesting, 90-deg tail morph,
-    // ceiling/floor alternation, dual-lane W-splits & hetero pockets), and probe `best_n + 1` (+2)!
+    // ceiling/floor alternation, dual-lane W-splits & hetero pockets), and probe `best_n + 1` (+2)
+    // including Wave-2/3 randomized band-order & dual-lane exploration (`variants 20..100`)!
     if best_n > 0 && Instant::now() < deadline {
         while best_n < prep.n_max_strict && Instant::now() < deadline {
             if let Some(higher) = try_variants_for_n(prep, cells, best_n + 1, full_vars, deadline) {
@@ -3114,10 +3281,38 @@ pub fn solve_from_cells(
                 best_layout = higher;
                 continue;
             }
-            if Instant::now() + Duration::from_millis(420) < deadline {
-                // Repair instead of Reject: if `best_n + 1` fits within `sheet_l + 32 mm`,
-                // run a short (340 ms) local Sparrow repair to nudge it cleanly into `[0, sheet_l]`!
-                let probe_dl = (Instant::now() + Duration::from_millis(220)).min(deadline);
+            if Instant::now() + Duration::from_millis(260) < deadline {
+                let rem_w2 = deadline.saturating_duration_since(Instant::now());
+                let w2_dl = (Instant::now() + rem_w2.mul_f64(0.40)).min(deadline);
+                if let Some(higher) = try_variant_range_for_n(
+                    prep,
+                    cells,
+                    best_n + 1,
+                    full_vars,
+                    68,
+                    true,
+                    w2_dl,
+                ) {
+                    best_n += 1;
+                    best_layout = higher;
+                    continue;
+                }
+            }
+            if Instant::now() + Duration::from_millis(260) < deadline {
+                let rem_w3 = deadline.saturating_duration_since(Instant::now());
+                let w3_dl = (Instant::now() + rem_w3.mul_f64(0.35)).min(deadline);
+                if let Some(higher) =
+                    try_variant_range_for_n(prep, cells, best_n + 1, 68, 116, true, w3_dl)
+                {
+                    best_n += 1;
+                    best_layout = higher;
+                    continue;
+                }
+            }
+            if Instant::now() + Duration::from_millis(520) < deadline {
+                // Repair instead of Reject: if `best_n + 1` fits within `sheet_l + 60 mm`,
+                // run a short (450 ms) local Sparrow repair to nudge it cleanly into `[0, sheet_l]`!
+                let probe_dl = (Instant::now() + Duration::from_millis(240)).min(deadline);
                 let near_cand = [0usize, 1, 5, 8, 9, 10, 11, 14, 15, 18]
                     .into_par_iter()
                     .filter_map(|v| {
@@ -3125,13 +3320,13 @@ pub fn solve_from_cells(
                             prep,
                             cells,
                             best_n + 1,
-                            sheet_l + 32.0,
+                            sheet_l + 60.0,
                             v,
                             None,
                             probe_dl,
                         )?;
                         let mx = layout_used_max_x(&insts);
-                        if mx <= sheet_l + 32.0 {
+                        if mx <= sheet_l + 60.0 {
                             Some((mx, insts))
                         } else {
                             None
@@ -3143,7 +3338,7 @@ pub fn solve_from_cells(
                         prep,
                         &cand,
                         best_n + 1,
-                        Duration::from_millis(340),
+                        Duration::from_millis(450),
                         deadline,
                     ) {
                         best_n += 1;
