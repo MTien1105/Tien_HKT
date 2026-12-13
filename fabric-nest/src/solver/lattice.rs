@@ -2124,20 +2124,21 @@ fn find_best_horizontal_lane_split(
     }
     let ref_a = cells_a.iter().find(|c| c.u.y.abs() <= 1e-9).unwrap_or(&cells_a[0]);
     let ref_b = cells_b.iter().find(|c| c.u.y.abs() <= 1e-9).unwrap_or(&cells_b[0]);
-    let solo_fill_a = (1.0 - (ref_a.top_shelf_h / w)).clamp(0.0, 1.0);
-    let solo_fill_b = (1.0 - (ref_b.top_shelf_h / w)).clamp(0.0, 1.0);
-    let baseline_fill = 0.5 * (solo_fill_a + solo_fill_b);
+    let baseline_dens = 0.5 * (ref_a.strip_density + ref_b.strip_density);
 
     let mut cands: Vec<(f64, usize, usize, f64)> = Vec::new();
     for (ia, ca) in cells_a.iter().take(6).enumerate() {
         if ca.u.y.abs() > 1e-9 || ca.v.y <= 1.0 || ca.comb_h >= w_avail - safe_gap - 30.0 {
             continue;
         }
+        // Solid area per unit X of 1 row of `ca` (`det = u.x * v.y` since `u.y == 0`)
+        let row_solid_h_a = ca.bulk_density * ca.v.y;
         let max_ra = (((w_avail - ca.comb_h) / ca.v.y).floor() as usize + 1).clamp(1, 14);
         for (ib, cb) in cells_b.iter().take(6).enumerate() {
             if cb.u.y.abs() > 1e-9 || cb.v.y <= 1.0 || cb.comb_h >= w_avail - safe_gap - 30.0 {
                 continue;
             }
+            let row_solid_h_b = cb.bulk_density * cb.v.y;
             for ra in 1..=max_ra {
                 let ha = ((ra - 1) as f64) * ca.v.y + ca.comb_h;
                 let rem_w = w_avail - ha - safe_gap - 0.5;
@@ -2146,10 +2147,12 @@ fn find_best_horizontal_lane_split(
                 }
                 let rb = (((rem_w - cb.comb_h) / cb.v.y).floor() as usize) + 1;
                 let hb = ((rb - 1) as f64) * cb.v.y + cb.comb_h;
-                let fill = (ha + hb) / w_avail;
-                if fill > baseline_fill + 0.035 && fill >= 0.89 {
+                let span_fill = (ha + hb) / w_avail;
+                let true_dens =
+                    ((ra as f64) * row_solid_h_a + (rb as f64) * row_solid_h_b) / w_avail;
+                if span_fill >= 0.89 && true_dens > baseline_dens + 0.028 {
                     let split_y = margin + ha + 0.25;
-                    cands.push((fill, ia, ib, split_y));
+                    cands.push((true_dens, ia, ib, split_y));
                 }
             }
         }
