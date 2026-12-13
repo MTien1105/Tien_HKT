@@ -346,7 +346,8 @@ fn fit_lattice_cell(
         }
         let mut best_vy: Option<(f64, f64)> = None;
         let mut shifted = Vec::with_capacity(members.len());
-        for s in 0..12 {
+        // Test zero shear (`s = 6 -> vx = 0.0`) FIRST so flat seams win unless shear genuinely shrinks `vy`!
+        for s in [6usize, 5, 7, 4, 8, 3, 9, 2, 10, 1, 11, 0] {
             let vx = ux * (s as f64 / 12.0) - 0.5 * ux;
             shifted.clear();
             for m in &members {
@@ -361,7 +362,7 @@ fn fit_lattice_cell(
                 prep,
                 safe_gap,
             ) {
-                if best_vy.is_none_or(|(_, by)| vy < by) {
+                if best_vy.is_none_or(|(_, by)| vy + 0.02 < by) {
                     best_vy = Some((vx, vy));
                 }
             }
@@ -408,7 +409,8 @@ fn fit_lattice_cell(
         }
         let mut best_ux: Option<(f64, f64)> = None;
         let mut shifted = Vec::with_capacity(members.len());
-        for s in 0..12 {
+        // Test zero vertical stagger (`s = 6 -> uy = 0.0`) FIRST so flat top shelves are preserved on ties!
+        for s in [6usize, 5, 7, 4, 8, 3, 9, 2, 10, 1, 11, 0] {
             let uy = vy * (s as f64 / 12.0) - 0.5 * vy;
             shifted.clear();
             for m in &members {
@@ -423,7 +425,7 @@ fn fit_lattice_cell(
                 prep,
                 safe_gap,
             ) {
-                if best_ux.is_none_or(|(bx, _)| ux < bx) {
+                if best_ux.is_none_or(|(bx, _)| ux + 0.02 < bx) {
                     best_ux = Some((ux, uy));
                 }
             }
@@ -1149,7 +1151,8 @@ pub fn best_cells_for_spec(
 
     let mut selected = Vec::with_capacity(k);
     let strip_key = |c: &LatticeCell| -> f64 {
-        overhang_adjusted_strip_density(c, est_copies, sheet_w, 1e-4)
+        let horiz_bonus = if c.u.y.abs() <= 1e-9 { 2e-5 } else { 0.0 };
+        overhang_adjusted_strip_density(c, est_copies, sheet_w, 1e-4) + horiz_bonus
             - (c.members.len() as f64) * 5e-5
     };
     all_cells.sort_by(|a, b| strip_key(b).total_cmp(&strip_key(a)));
@@ -2119,8 +2122,10 @@ fn find_best_horizontal_lane_split(
     if w_avail <= 10.0 || cells_a.is_empty() || cells_b.is_empty() {
         return None;
     }
-    let solo_fill_a = (1.0 - (cells_a[0].top_shelf_h / w)).clamp(0.0, 1.0);
-    let solo_fill_b = (1.0 - (cells_b[0].top_shelf_h / w)).clamp(0.0, 1.0);
+    let ref_a = cells_a.iter().find(|c| c.u.y.abs() <= 1e-9).unwrap_or(&cells_a[0]);
+    let ref_b = cells_b.iter().find(|c| c.u.y.abs() <= 1e-9).unwrap_or(&cells_b[0]);
+    let solo_fill_a = (1.0 - (ref_a.top_shelf_h / w)).clamp(0.0, 1.0);
+    let solo_fill_b = (1.0 - (ref_b.top_shelf_h / w)).clamp(0.0, 1.0);
     let baseline_fill = 0.5 * (solo_fill_a + solo_fill_b);
 
     let mut cands: Vec<(f64, usize, usize, f64)> = Vec::new();
