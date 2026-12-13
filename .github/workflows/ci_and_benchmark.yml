@@ -1,0 +1,231 @@
+name: Cloud CI & 1000-Test Matrix Benchmark
+
+on:
+  push:
+    branches:
+      - develop
+      - "feat/**"
+    paths:
+      - "fabric-nest/**"
+      - "tools/**"
+      - ".github/workflows/ci_and_benchmark.yml"
+  pull_request:
+    branches:
+      - develop
+  workflow_dispatch:
+    inputs:
+      run_full_1000:
+        description: "Run all 1,000 train/ tests across 20 parallel cloud runners"
+        required: false
+        type: boolean
+        default: false
+      time_limit:
+        description: "Per-test time limit in seconds (30 for fast sweep, 105 for contest benchmark)"
+        required: false
+        type: string
+        default: "30"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  quick-verify:
+    name: Build, Unit Tests, 52 Stress & 25 Stratified A/B
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fabric-nest -> target"
+
+      - name: Run all unit tests (release)
+        working-directory: fabric-nest
+        run: cargo test --release --locked
+
+      - name: Build native release binary
+        working-directory: fabric-nest
+        run: cargo build --release --locked
+
+      - name: Upload compiled Linux release binary for matrix shards
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_1000 == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: fabric-nest-bin
+          path: fabric-nest/target/release/fabric-nest
+          retention-days: 3
+
+      - name: Verify 52 stress_tests
+        run: |
+          python3 tools/benchmark.py \
+            --bin fabric-nest/target/release/fabric-nest \
+            --input-dir stress_tests \
+            --out-dir /tmp/out_stress \
+            --time-limit 3 \
+            --seed 42 \
+            --csv /tmp/stress.csv
+
+      - name: Run 25-file diagnostic & stratified train A/B benchmark (30s)
+        run: |
+          mkdir -p /tmp/ab25_in
+          for id in 000000 000012 000020 000043 000052 000056 000100 000105 000134 000181 \
+                    000194 000200 000216 000285 000333 000341 000347 000500 000652 000702 \
+                    000760 000848 000861 000939 000948; do
+            cp "train/set_${id}.json" "/tmp/ab25_in/set_${id}.json"
+          done
+          python3 tools/benchmark.py \
+            --bin fabric-nest/target/release/fabric-nest \
+            --input-dir /tmp/ab25_in \
+            --out-dir /tmp/ab25_out \
+            --time-limit 30 \
+            --seed 42 \
+            --csv /tmp/ab25.csv
+
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import csv
+          # V6 Kaggle 105s baseline on these exact 25 diagnostic tests
+          v6 = {
+              "set_000000.json": (29, 0.8085), "set_000012.json": (22, 0.7558),
+              "set_000020.json": (32, 0.7850), "set_000043.json": (20, 0.6846),
+              "set_000052.json": (14, 0.8500), "set_000056.json": (6,  0.6653),
+              "set_000100.json": (15, 0.7133), "set_000105.json": (20, 0.7035),
+              "set_000134.json": (24, 0.7252), "set_000181.json": (21, 0.7094),
+              "set_000194.json": (28, 0.7409), "set_000200.json": (19, 0.7601),
+              "set_000216.json": (9,  0.7191), "set_000285.json": (9,  0.7220),
+              "set_000333.json": (23, 0.7786), "set_000341.json": (7,  0.6637),
+              "set_000347.json": (38, 0.8865), "set_000500.json": (9,  0.6999),
+              "set_000652.json": (39, 0.8781), "set_000702.json": (15, 0.6734),
+              "set_000760.json": (23, 0.7010), "set_000848.json": (11, 0.7162),
+              "set_000861.json": (19, 0.7448), "set_000939.json": (29, 0.7130),
+              "set_000948.json": (5,  0.6549),
+          }
+          s_rows = list(csv.DictReader(open("/tmp/stress.csv")))
+          a_rows = list(csv.DictReader(open("/tmp/ab25.csv")))
+          s_n = sum(int(r["n"]) for r in s_rows)
+          s_ok = sum(1 for r in s_rows if r["valid"] == "True")
+
+          v7_n = sum(int(r["n"]) for r in a_rows)
+          v6_n = sum(v6[r["file"]][0] for r in a_rows)
+          v7_u = sum(float(r["utilization"]) for r in a_rows) / len(a_rows) * 100
+          v6_u = sum(v6[r["file"]][1] for r in a_rows) / len(a_rows) * 100
+
+          print(f"## Quick Cloud Gate Summary")
+          print(f"- **Stress Tests (52 files)**: `{s_ok}/52` valid | `total_n = {s_n}`")
+          print(f"- **25-File Diagnostic A/B (30s vs V6 Kaggle 105s)**: `{v7_n}` sets (`{v7_u:.2f}%`) vs V6 `{v6_n}` sets (`{v6_u:.2f}%`) -> **`{v7_n - v6_n:+d}` sets (`{v7_u - v6_u:+.2f}%`)**\n")
+          print("| File | V6 Kaggle (105s) | V7 Cloud (30s) | Delta n | V7 Util | Time |")
+          print("|---|---:|---:|---:|---:|---:|")
+          for r in a_rows:
+              fn = r["file"]
+              bn, bu = v6[fn]
+              cn = int(r["n"])
+              cu = float(r["utilization"]) * 100
+              print(f"| `{fn}` | {bn} ({bu*100:.2f}%) | {cn} | {cn-bn:+d} | {cu:.2f}% | {r['elapsed_sec']}s |")
+          PY
+
+  full-1000-shard:
+    name: "Shard ${{ matrix.shard }}/20 (50 tests)"
+    needs: quick-verify
+    if: github.event_name == 'workflow_dispatch' && inputs.run_full_1000 == true
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build portable AVX2 release binary on runner CPU
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fabric-nest -> target"
+
+      - name: Compile native binary for this runner
+        working-directory: fabric-nest
+        run: cargo build --release --locked
+
+      - name: Run 50 tests for shard ${{ matrix.shard }}/20 + render SVGs
+        run: |
+          OUT="/tmp/shard_${{ matrix.shard }}"
+          mkdir -p "$OUT/json" "$OUT/images"
+          python3 tools/benchmark.py \
+            --bin fabric-nest/target/release/fabric-nest \
+            --input-dir train \
+            --out-dir "$OUT/json" \
+            --shard "${{ matrix.shard }}/20" \
+            --time-limit "${{ inputs.time_limit }}" \
+            --seed 42 \
+            --csv "$OUT/shard_${{ matrix.shard }}.csv"
+          for jf in "$OUT/json"/set_*.json; do
+            base=$(basename "$jf" .json)
+            python3 tools/render_svg.py "train/${base}.json" "$jf" "$OUT/images/${base}.svg" >/dev/null
+          done
+
+      - name: Upload shard output
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: /tmp/shard_${{ matrix.shard }}
+          retention-days: 7
+
+  aggregate-1000:
+    name: Aggregate All 1,000 Tests & Zip Outputs
+    needs: full-1000-shard
+    if: github.event_name == 'workflow_dispatch' && inputs.run_full_1000 == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all 20 shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: /tmp/all_shards
+
+      - name: Merge 1,000 JSONs + 1,000 SVGs and summarize vs V6
+        run: |
+          MERGED="/tmp/results_1000"
+          mkdir -p "$MERGED/json" "$MERGED/images"
+          cp /tmp/all_shards/shard-*/json/set_*.json "$MERGED/json/"
+          cp /tmp/all_shards/shard-*/images/set_*.svg "$MERGED/images/"
+
+          python3 - <<'PY' | tee "$MERGED/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          import csv, glob, statistics
+          rows = []
+          for p in sorted(glob.glob("/tmp/all_shards/shard-*/shard_*.csv")):
+              rows.extend(csv.DictReader(open(p)))
+          rows.sort(key=lambda r: r["file"])
+          valid = sum(1 for r in rows if r["valid"] == "True")
+          tot_n = sum(int(r["n"]) for r in rows)
+          tot_wa = sum(float(r["waste_area"]) for r in rows)
+          utils = [float(r["utilization"]) * 100 for r in rows]
+          ge80 = sum(1 for u in utils if u >= 80.0)
+          ge85 = sum(1 for u in utils if u >= 85.0)
+          ge90 = sum(1 for u in utils if u >= 90.0)
+          print(f"# Full 1,000-Test Cloud Benchmark Summary")
+          print(f"- **Valid**: `{valid}/{len(rows)}`")
+          print(f"- **Total Complete Sets (`total_n`)**: `{tot_n:,}` (vs V6 Kaggle `17,927` -> **`{tot_n - 17927:+,}` sets**)")
+          print(f"- **Mean Utilization**: `{statistics.mean(utils):.2f}%` (vs V6 `77.19%` -> **`{statistics.mean(utils) - 77.19:+.2f}%`**)")
+          print(f"- **Median / P90 / Max**: `{statistics.median(utils):.2f}%` / `{sorted(utils)[int(0.9*len(utils))]:.2f}%` / `{max(utils):.2f}%`")
+          print(f"- **Total Waste Area (`WA`)**: `{tot_wa:,.2f} mm^2`")
+          print(f"- **Tests >= 80% / >= 85% / >= 90%**: `{ge80}` / `{ge85}` / `{ge90}`")
+          PY
+
+          cd /tmp
+          zip -q -r /tmp/results_1000.zip results_1000
+
+      - name: Upload complete results_1000.zip (1,000 JSONs + 1,000 SVGs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: results_1000
+          path: /tmp/results_1000.zip
+          retention-days: 14

@@ -177,6 +177,22 @@ fn build_rotated_protos(prep: &PreparedProblem, cell: f64) -> Vec<Vec<RotatedPro
                     list.push(a);
                 }
             };
+            if let Some(chord_ang) = crate::solver::lattice::detect_curved_arc_chord(prep, spec_idx)
+            {
+                if continuous {
+                    let tv = (std::f64::consts::FRAC_PI_2 - chord_ang)
+                        .rem_euclid(std::f64::consts::TAU);
+                    let th = (-chord_ang).rem_euclid(std::f64::consts::TAU);
+                    for a in [
+                        tv,
+                        (tv + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU),
+                        th,
+                        (th + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU),
+                    ] {
+                        push_uniq(&mut angles, a);
+                    }
+                }
+            }
             if let Some(sp) = &pp.self_pair {
                 push_uniq(&mut angles, sp.base_theta);
                 push_uniq(&mut angles, sp.partner_theta);
@@ -846,9 +862,13 @@ fn build_width_knapsack_order(
     let w = prep.problem.width;
     let gap = STAGE1_SAFE_GAP;
     let area_cut = (prep.problem.set_area() * 0.015).clamp(2200.0, 5500.0);
+    let is_arc: Vec<bool> = (0..n_specs)
+        .map(|s| crate::solver::lattice::detect_curved_arc_chord(prep, s).is_some())
+        .collect();
     let mut struct_specs: Vec<usize> = (0..n_specs)
         .filter(|&s| {
-            prep.pieces[s].pocket_mate.is_none()
+            !is_arc[s]
+                && prep.pieces[s].pocket_mate.is_none()
                 && !protos[s].is_empty()
                 && prep.pieces[s].area >= area_cut
         })
@@ -857,7 +877,8 @@ fn build_width_knapsack_order(
     // only complete residual top bands (`w - used_h`) at the end of `extras`!
     let mut slender_completers: Vec<usize> = (0..n_specs)
         .filter(|&s| {
-            prep.pieces[s].pocket_mate.is_none()
+            !is_arc[s]
+                && prep.pieces[s].pocket_mate.is_none()
                 && !protos[s].is_empty()
                 && prep.pieces[s].area < area_cut
                 && protos[s][0].pw.max(protos[s][0].ph) >= 185.0
@@ -896,7 +917,8 @@ fn build_width_knapsack_order(
     // so small pieces don't all get absorbed into `x < 2200` while starving the right half of the sheet!
     let mut filler_specs: Vec<usize> = (0..n_specs)
         .filter(|&s| {
-            !struct_specs.contains(&s)
+            !is_arc[s]
+                && !struct_specs.contains(&s)
                 && !slender_completers.contains(&s)
                 && prep.pieces[s].pocket_mate.is_none()
         })

@@ -69,7 +69,8 @@ fn groups_violate(
     false
 }
 
-/// Monotonically slides `group_b` from `hi` down toward `lo` along `dir` to find outer contact + bisection.
+/// Scans `group_b` from `hi` down toward `lo` along `dir` (including deep concave pockets past minor pinches)
+/// and bisects the innermost valid contact boundary.
 fn min_clear_shift(
     group_a: &[PlacedInstance],
     group_b: &[PlacedInstance],
@@ -82,21 +83,26 @@ fn min_clear_shift(
     if hi < lo || groups_violate(group_a, group_b, dir * hi, prep, safe_gap) {
         return None;
     }
-    const STEPS: usize = 14;
-    let mut last_good = hi;
-    let mut first_bad = None;
+    const STEPS: usize = 18;
+    let mut best_good = hi;
+    let mut bad_below: Option<f64> = None;
+    let mut prev_good = true;
     for k in 1..=STEPS {
         let t = hi - (hi - lo) * (k as f64 / STEPS as f64);
-        if groups_violate(group_a, group_b, dir * t, prep, safe_gap) {
-            first_bad = Some(t);
-            break;
+        let bad = groups_violate(group_a, group_b, dir * t, prep, safe_gap);
+        if !bad {
+            best_good = t;
+            bad_below = None;
+            prev_good = true;
+        } else if prev_good {
+            bad_below = Some(t);
+            prev_good = false;
         }
-        last_good = t;
     }
-    let Some(mut bad) = first_bad else {
-        return Some(last_good);
+    let Some(mut bad) = bad_below else {
+        return Some(best_good);
     };
-    let mut good = last_good;
+    let mut good = best_good;
     for _ in 0..13 {
         let mid = 0.5 * (bad + good);
         if groups_violate(group_a, group_b, dir * mid, prep, safe_gap) {
@@ -106,6 +112,31 @@ fn min_clear_shift(
         }
     }
     Some(good)
+}
+
+/// Finite-band X-advance per piece when packing `est_copies` across `[0, W]`:
+/// penalizes diagonal overhang triangles `(rows - 1) * |v.x|` and discrete column rounding.
+#[inline]
+fn finite_band_dx_per_piece(
+    cell: &LatticeCell,
+    est_copies: usize,
+    sheet_w: f64,
+    margin: f64,
+) -> f64 {
+    let n_cop = est_copies.max(2);
+    let m = cell.members.len().max(1);
+    let avail_h = (sheet_w - 2.0 * margin - cell.comb_h).max(0.0);
+    let vy = cell.v.y.max(1.0);
+    let rows = ((avail_h / vy).floor() as usize + 1).max(1);
+    let per_col = (m * rows).max(1);
+    let cols = n_cop.div_ceil(per_col).max(1);
+    let overhang = if cell.u.y.abs() <= 1e-9 {
+        ((rows.saturating_sub(1)) as f64) * cell.v.x.abs()
+    } else {
+        0.0
+    };
+    let tail_pad = (cell.comb_w - cell.u.x).max(0.0);
+    ((cols as f64) * cell.u.x + overhang + tail_pad) / (n_cop as f64)
 }
 
 fn normalize_cluster(mut members: Vec<PlacedInstance>) -> (Vec<PlacedInstance>, f64, f64) {
@@ -499,17 +530,18 @@ fn evaluate_angle_cells(
     let p0 = &single_m[0];
     let p1_base = &p1_vec[0];
 
-    // 2a. Compact flat-seam single-pair docking (zero horizontal overhang at band seams!)
-    let mut best_v_brick: Option<(f64, PlacedInstance)> = None;
-    for i in 0..7 {
-        let frac = (i as f64 / 6.0) - 0.5;
-        let dx = 0.5 * (sw - w1) + frac * 0.72 * sw;
+    // 2a. Compact flat-seam single-pair docking (tracks both min box-area AND min orthogonal span!)
+    let mut best_v_box: Option<(f64, PlacedInstance)> = None;
+    let mut best_v_hspan: Option<(f64, PlacedInstance)> = None;
+    for i in 0..13 {
+        let frac = (i as f64 / 12.0) - 0.5;
+        let dx = 0.5 * (sw - w1) + frac * 0.88 * sw;
         let p1_dx = [translate_instance(p1_base, 0, Vec2::new(dx, 0.0))];
         if let Some(dy) = min_clear_shift(
             &single_m,
             &p1_dx,
             Vec2::new(0.0, 1.0),
-            -0.75 * h1,
+            -0.82 * h1,
             sh + safe_gap + 0.5,
             prep,
             safe_gap,
@@ -518,36 +550,46 @@ fn evaluate_angle_cells(
             let comb = p0.aabb.union(placed_p1.aabb);
             if comb.height() <= sheet_w - 2e-4 {
                 let box_area = comb.width() * comb.height();
-                if best_v_brick.as_ref().is_none_or(|(ba, _)| box_area < *ba) {
-                    best_v_brick = Some((box_area, placed_p1));
+                let h_span = comb.height();
+                if best_v_box.as_ref().is_none_or(|(ba, _)| box_area < *ba) {
+                    best_v_box = Some((box_area, placed_p1.clone()));
+                }
+                if best_v_hspan.as_ref().is_none_or(|(bh, _)| h_span < *bh) {
+                    best_v_hspan = Some((h_span, placed_p1));
                 }
             }
         }
     }
     let mut brick_v_dx = f64::NAN;
-    if let Some((_, partner)) = best_v_brick {
-        brick_v_dx = partner.aabb.min_x;
-        let (cm, cw, ch) = normalize_cluster(vec![p0.clone(), partner]);
-        if let Some(c) = fit_lattice_cell(spec_idx, cm.clone(), cw, ch, true, prep, safe_gap) {
-            out.push(c);
-        }
-        if ch <= sheet_w * 0.65 {
-            if let Some(c) = fit_lattice_cell(spec_idx, cm, cw, ch, false, prep, safe_gap) {
+    for cand_opt in [best_v_box, best_v_hspan] {
+        if let Some((_, partner)) = cand_opt {
+            if brick_v_dx.is_finite() && (partner.aabb.min_x - brick_v_dx).abs() < 4.0 {
+                continue;
+            }
+            brick_v_dx = partner.aabb.min_x;
+            let (cm, cw, ch) = normalize_cluster(vec![p0.clone(), partner]);
+            if let Some(c) = fit_lattice_cell(spec_idx, cm.clone(), cw, ch, true, prep, safe_gap) {
                 out.push(c);
+            }
+            if ch <= sheet_w - 2e-4 {
+                if let Some(c) = fit_lattice_cell(spec_idx, cm, cw, ch, false, prep, safe_gap) {
+                    out.push(c);
+                }
             }
         }
     }
 
-    let mut best_h_brick: Option<(f64, PlacedInstance)> = None;
-    for i in 0..7 {
-        let frac = (i as f64 / 6.0) - 0.5;
-        let dy = 0.5 * (sh - h1) + frac * 0.72 * sh;
+    let mut best_h_box: Option<(f64, PlacedInstance)> = None;
+    let mut best_h_wspan: Option<(f64, PlacedInstance)> = None;
+    for i in 0..13 {
+        let frac = (i as f64 / 12.0) - 0.5;
+        let dy = 0.5 * (sh - h1) + frac * 0.88 * sh;
         let p1_dy = [translate_instance(p1_base, 0, Vec2::new(0.0, dy))];
         if let Some(dx) = min_clear_shift(
             &single_m,
             &p1_dy,
             Vec2::new(1.0, 0.0),
-            -0.75 * w1,
+            -0.82 * w1,
             sw + safe_gap + 0.5,
             prep,
             safe_gap,
@@ -556,20 +598,31 @@ fn evaluate_angle_cells(
             let comb = p0.aabb.union(placed_p1.aabb);
             if comb.height() <= sheet_w - 2e-4 {
                 let box_area = comb.width() * comb.height();
-                if best_h_brick.as_ref().is_none_or(|(ba, _)| box_area < *ba) {
-                    best_h_brick = Some((box_area, placed_p1));
+                let w_span = comb.width();
+                if best_h_box.as_ref().is_none_or(|(ba, _)| box_area < *ba) {
+                    best_h_box = Some((box_area, placed_p1.clone()));
+                }
+                if best_h_wspan.as_ref().is_none_or(|(bw, _)| w_span < *bw) {
+                    best_h_wspan = Some((w_span, placed_p1));
                 }
             }
         }
     }
-    if let Some((_, partner)) = best_h_brick {
-        let (cm, cw, ch) = normalize_cluster(vec![p0.clone(), partner]);
-        if let Some(c) = fit_lattice_cell(spec_idx, cm.clone(), cw, ch, true, prep, safe_gap) {
-            out.push(c);
-        }
-        if ch <= sheet_w * 0.65 {
-            if let Some(c) = fit_lattice_cell(spec_idx, cm, cw, ch, false, prep, safe_gap) {
+    let mut brick_h_dy = f64::NAN;
+    for cand_opt in [best_h_box, best_h_wspan] {
+        if let Some((_, partner)) = cand_opt {
+            if brick_h_dy.is_finite() && (partner.aabb.min_y - brick_h_dy).abs() < 4.0 {
+                continue;
+            }
+            brick_h_dy = partner.aabb.min_y;
+            let (cm, cw, ch) = normalize_cluster(vec![p0.clone(), partner]);
+            if let Some(c) = fit_lattice_cell(spec_idx, cm.clone(), cw, ch, true, prep, safe_gap) {
                 out.push(c);
+            }
+            if ch <= sheet_w - 2e-4 {
+                if let Some(c) = fit_lattice_cell(spec_idx, cm, cw, ch, false, prep, safe_gap) {
+                    out.push(c);
+                }
             }
         }
     }
@@ -591,14 +644,14 @@ fn evaluate_angle_cells(
             translate_instance(p0, 0, Vec2::new(ux0, 0.0)),
         ];
         let mut best_valley_v: Option<(f64, PlacedInstance)> = None;
-        for i in 0..8 {
-            let dx = ux0 * (i as f64 / 8.0) - 0.5 * ux0;
+        for i in 0..12 {
+            let dx = ux0 * (i as f64 / 12.0) - 0.5 * ux0;
             let p1_dx = [translate_instance(p1_base, 0, Vec2::new(dx, 0.0))];
             if let Some(dy) = min_clear_shift(
                 &row3,
                 &p1_dx,
                 Vec2::new(0.0, 1.0),
-                -0.85 * h1,
+                -0.88 * h1,
                 sh + safe_gap + 0.5,
                 prep,
                 safe_gap,
@@ -614,7 +667,7 @@ fn evaluate_angle_cells(
             }
         }
         if let Some((_, partner)) = best_valley_v {
-            if !brick_v_dx.is_finite() || (partner.aabb.min_x - brick_v_dx).abs() > 8.0 {
+            if !brick_v_dx.is_finite() || (partner.aabb.min_x - brick_v_dx).abs() > 6.0 {
                 let (cm, cw, ch) = normalize_cluster(vec![p0.clone(), partner]);
                 if let Some(c) = fit_lattice_cell(spec_idx, cm, cw, ch, true, prep, safe_gap) {
                     out.push(c);
@@ -624,8 +677,8 @@ fn evaluate_angle_cells(
     }
 
     // 2c. Valley-interlocked vertical columns: slide `p1` horizontally onto `[p0 - vy0, p0, p0 + vy0]`
-    // Unlocks tighter column pitch for tall curved garment panels spanning W = 1500 mm!
-    if sh * 1.8 + safe_gap <= sheet_w {
+    // Unlocks tighter column pitch for tall curved/tapered garment panels spanning W = 1500 mm!
+    if sh <= sheet_w - 2e-4 {
         if let Some(vy0) = min_clear_shift(
             &single_m,
             &single_m,
@@ -641,14 +694,14 @@ fn evaluate_angle_cells(
                 translate_instance(p0, 0, Vec2::new(0.0, vy0)),
             ];
             let mut best_valley_h: Option<(f64, PlacedInstance)> = None;
-            for i in 0..8 {
-                let dy = vy0 * (i as f64 / 8.0) - 0.5 * vy0;
+            for i in 0..12 {
+                let dy = vy0 * (i as f64 / 12.0) - 0.5 * vy0;
                 let p1_dy = [translate_instance(p1_base, 0, Vec2::new(0.0, dy))];
                 if let Some(dx) = min_clear_shift(
                     &col3,
                     &p1_dy,
                     Vec2::new(1.0, 0.0),
-                    -0.85 * w1,
+                    -0.88 * w1,
                     sw + safe_gap + 0.5,
                     prep,
                     safe_gap,
@@ -729,7 +782,7 @@ fn evaluate_angle_cells(
 /// Detects curved-arc pieces (e.g. curved waistbands / collars):
 /// `area / convex_hull_area < 0.72 && hull_aspect > 3.5` (or 0-deg parallel `self_pair` with concave arc aspect).
 /// Returns the local chord angle (longest convex-hull diameter direction) in radians.
-fn detect_curved_arc_chord(prep: &PreparedProblem, spec_idx: usize) -> Option<f64> {
+pub(crate) fn detect_curved_arc_chord(prep: &PreparedProblem, spec_idx: usize) -> Option<f64> {
     let pp = &prep.pieces[spec_idx];
     if pp.clean_poly.len() < 5 {
         return None;
@@ -772,13 +825,17 @@ fn detect_curved_arc_chord(prep: &PreparedProblem, spec_idx: usize) -> Option<f6
     }
     let chord_thick = (max_p - min_p).max(1e-3);
     let aspect = chord_len / chord_thick;
+    let bbox_fill = pp.area / (chord_len * chord_thick).max(1.0);
 
     let is_0deg_self_pair = pp.self_pair.as_ref().is_some_and(|sp| {
         let d = (sp.partner_theta - sp.base_theta).abs().rem_euclid(TAU);
-        d < 0.12 || (TAU - d) < 0.12
+        d < 0.14 || (TAU - d) < 0.14
     });
 
-    if (solidity < 0.72 && aspect > 3.5) || (is_0deg_self_pair && solidity < 0.80 && aspect > 2.6) {
+    if (solidity < 0.76 && aspect > 2.4)
+        || (bbox_fill < 0.44 && aspect > 2.1 && pp.clean_poly.len() >= 8)
+        || (is_0deg_self_pair && solidity < 0.82 && aspect > 2.3)
+    {
         Some(chord_vec.y.atan2(chord_vec.x))
     } else {
         None
@@ -814,7 +871,7 @@ fn evaluate_curved_arc_cells(
         let theta_v = (FRAC_PI_2 - chord_angle).rem_euclid(TAU);
         let theta_h = (-chord_angle).rem_euclid(TAU);
         for base in [theta_v, theta_v + PI, theta_h, theta_h + PI] {
-            for deg in [0.0_f64, -1.5, 1.5, -3.5, 3.5] {
+            for deg in [0.0_f64, -1.8, 1.8, -4.5, 4.5, -8.5, 8.5] {
                 push_ang(&mut thetas, base + deg.to_radians());
             }
         }
@@ -869,7 +926,7 @@ pub fn best_cells_for_spec(
     let set_area = prep.problem.set_area().max(1.0);
     let curved_chord = detect_curved_arc_chord(prep, spec_idx);
     let min_gate = if curved_chord.is_some() {
-        (set_area * 0.010).min(1800.0)
+        (set_area * 0.003).min(900.0)
     } else {
         (set_area * 0.015).min(2400.0)
     };
@@ -1015,21 +1072,41 @@ pub fn best_cells_for_spec(
         evaluate_angle_cells(prep, spec_idx, th, safe_gap, radial_phase, deadline, &mut all_cells);
     }
 
-    // Local angle polish (+-2.0 deg, +-0.8 deg) around top 2 strip-fit winners to snap onto row-count cliffs
+    let est_copies = ((prep.n_max_strict * 4 / 5).max(4)) * spec.quantity.max(1);
+    let sheet_w = prep.problem.width;
+
+    // Row-Cliff Angle Snapping + Fine Finite-Band Polish:
+    // Targets both top finite-dx winners AND cells within 24% of unlocking +1 extra row in W = 1500 mm!
     if continuous && !is_secondary && !all_cells.is_empty() && Instant::now() < deadline {
-        all_cells.sort_by(|a, b| b.strip_density.partial_cmp(&a.strip_density).unwrap());
-        let mut refine_seeds = Vec::with_capacity(2);
+        all_cells.sort_by(|a, b| {
+            finite_band_dx_per_piece(a, est_copies, sheet_w, 1e-4)
+                .partial_cmp(&finite_band_dx_per_piece(b, est_copies, sheet_w, 1e-4))
+                .unwrap()
+        });
+        let mut refine_seeds: Vec<f64> = Vec::with_capacity(4);
         for c in &all_cells {
             let th0 = c.members[0].tf.theta.rem_euclid(PI);
-            if !refine_seeds.iter().any(|&e: &f64| (e - th0).abs() < 0.05) {
+            if !refine_seeds.iter().any(|&e| (e - th0).abs() < 0.05) {
                 refine_seeds.push(th0);
                 if refine_seeds.len() >= 2 {
                     break;
                 }
             }
         }
+        // Also add up to 2 cliff-edge angles close to fitting one additional vertical row
+        for c in &all_cells {
+            if c.top_shelf_h > 1.0 && (c.v.y - c.top_shelf_h) <= 0.24 * c.v.y {
+                let th0 = c.members[0].tf.theta.rem_euclid(PI);
+                if !refine_seeds.iter().any(|&e| (e - th0).abs() < 0.04) {
+                    refine_seeds.push(th0);
+                    if refine_seeds.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
         for base_th in refine_seeds {
-            for deg in [-2.0_f64, -0.8, 0.8, 2.0] {
+            for deg in [-3.0_f64, -1.8, -0.9, -0.35, 0.35, 0.9, 1.8, 3.0] {
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -1043,7 +1120,8 @@ pub fn best_cells_for_spec(
         return Vec::new();
     }
 
-    // Select diverse top-K: keep both flat-seam bricks and valley-interlocked cells
+    // Select diverse top-K: finite-band dx champion first, then strip_density, bulk_density,
+    // plus at least 1 orthogonal (~90-deg) cell reserved for Tail Morphing!
     let is_distinct = |cand: &LatticeCell, picked: &[LatticeCell]| -> bool {
         !picked.iter().any(|p| {
             p.members.len() == cand.members.len()
@@ -1054,8 +1132,36 @@ pub fn best_cells_for_spec(
     };
 
     let mut selected = Vec::with_capacity(k);
+    all_cells.sort_by(|a, b| {
+        finite_band_dx_per_piece(a, est_copies, sheet_w, 1e-4)
+            .partial_cmp(&finite_band_dx_per_piece(b, est_copies, sheet_w, 1e-4))
+            .unwrap()
+    });
+    let finite_quota = ((k * 2) / 5).max(2).min(k);
+    for c in &all_cells {
+        if selected.len() >= finite_quota {
+            break;
+        }
+        if is_distinct(c, &selected) {
+            selected.push(c.clone());
+        }
+    }
+
+    // Reserve 1 orthogonal (~90 deg from primary cell) candidate for 90-deg Tail Morphing
+    if let Some(primary) = selected.first() {
+        let th_p = primary.members[0].tf.theta;
+        if selected.len() < k {
+            if let Some(orth) = all_cells.iter().find(|c| {
+                let dth = (c.members[0].tf.theta - th_p).sin().abs();
+                dth >= 0.70 && is_distinct(c, &selected)
+            }) {
+                selected.push(orth.clone());
+            }
+        }
+    }
+
     all_cells.sort_by(|a, b| b.strip_density.partial_cmp(&a.strip_density).unwrap());
-    let strip_quota = ((k * 3) / 5).max(1);
+    let strip_quota = ((k * 3) / 4).max(finite_quota + 1).min(k);
     for c in &all_cells {
         if selected.len() >= strip_quota {
             break;
@@ -1083,7 +1189,7 @@ pub fn compute_all_lattice_cells(
 ) -> Vec<Vec<LatticeCell>> {
     (0..prep.pieces.len())
         .into_par_iter()
-        .map(|spec_idx| best_cells_for_spec(prep, spec_idx, 6, deadline))
+        .map(|spec_idx| best_cells_for_spec(prep, spec_idx, 8, deadline))
         .collect()
 }
 
@@ -1416,6 +1522,119 @@ fn slide_band_left(
     }
 }
 
+/// Slides each horizontal row cluster of `band` independently in `-x` into staircase cavities
+/// of `placed` while preserving `safe_gap` against sibling rows of `band`.
+#[allow(clippy::too_many_arguments)]
+fn slide_rows_into_seam(
+    prep: &PreparedProblem,
+    band: &mut [PlacedInstance],
+    placed: &[PlacedInstance],
+    row_pitch_y: f64,
+    grid: &mut SpatialIndex,
+    cands: &mut Vec<usize>,
+    max_slide: f64,
+    margin: f64,
+    safe_gap: f64,
+    deadline: Instant,
+) {
+    if band.len() <= 1 || placed.is_empty() || max_slide <= 1.0 || Instant::now() >= deadline {
+        return;
+    }
+    let pitch = row_pitch_y.max(25.0);
+    let base_y = band
+        .iter()
+        .map(|b| b.aabb.min_y)
+        .fold(f64::INFINITY, f64::min);
+    let row_ids: Vec<isize> = band
+        .iter()
+        .map(|b| (((b.aabb.min_y + b.aabb.max_y) * 0.5 - base_y) / pitch).round() as isize)
+        .collect();
+    let mut unique_rows = row_ids.clone();
+    unique_rows.sort_unstable();
+    unique_rows.dedup();
+    if unique_rows.len() <= 1 || unique_rows.len() > 24 {
+        return;
+    }
+
+    let mut row_idx_buf = Vec::with_capacity(band.len());
+    for &rid in &unique_rows {
+        if Instant::now() >= deadline {
+            break;
+        }
+        row_idx_buf.clear();
+        let mut min_rx = f64::INFINITY;
+        for (idx, &r) in row_ids.iter().enumerate() {
+            if r == rid {
+                row_idx_buf.push(idx);
+                min_rx = min_rx.min(band[idx].aabb.min_x);
+            }
+        }
+        let hi_lim = (min_rx - margin - 1e-6).max(0.0).min(max_slide);
+        if hi_lim <= 1.0 {
+            continue;
+        }
+
+        let can_shift_row = |s: f64,
+                             band_ref: &[PlacedInstance],
+                             grid: &mut SpatialIndex,
+                             cands: &mut Vec<usize>|
+         -> bool {
+            let delta = Vec2::new(-s, 0.0);
+            for &idx in &row_idx_buf {
+                let moved = translate_instance(&band_ref[idx], band_ref[idx].set_id, delta);
+                if moved.aabb.min_x < margin
+                    || !instance_inside_sheet_len(&moved, prep, f64::INFINITY, margin, safe_gap)
+                    || !clear_against_placed(&moved, placed, grid, cands, prep, safe_gap)
+                {
+                    return false;
+                }
+                let exp = moved.aabb.expanded(safe_gap);
+                for (oidx, ob) in band_ref.iter().enumerate() {
+                    if row_ids[oidx] == rid {
+                        continue;
+                    }
+                    if exp.intersects(ob.aabb) && instances_violate_gap(&moved, ob, prep, safe_gap)
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        const RSTEPS: usize = 8;
+        let mut best_s = 0.0_f64;
+        let mut bad_s = None;
+        for k in 1..=RSTEPS {
+            let s = hi_lim * (k as f64 / RSTEPS as f64);
+            if can_shift_row(s, band, grid, cands) {
+                best_s = s;
+            } else {
+                bad_s = Some(s);
+                break;
+            }
+        }
+        if let Some(mut hi) = bad_s {
+            let mut lo = best_s;
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                if can_shift_row(mid, band, grid, cands) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            best_s = lo;
+        }
+        if best_s > 0.5 {
+            let delta = Vec2::new(-best_s, 0.0);
+            for &idx in &row_idx_buf {
+                band[idx] = translate_instance(&band[idx], band[idx].set_id, delta);
+            }
+        }
+    }
+}
+
 fn build_tuck_protos_for_spec(
     prep: &PreparedProblem,
     spec_idx: usize,
@@ -1425,31 +1644,53 @@ fn build_tuck_protos_for_spec(
     let w = prep.problem.width;
     let pad = 1e-4 + 5e-4;
     let is_small = pp.area < 7500.0;
+    let continuous = matches!(prep.problem.constraints.rotation, RotationPolicy::Continuous);
     let max_ang = if matches!(prep.problem.pieces[spec_idx].shape, Shape::Circle { .. }) {
         1usize
     } else if is_small {
-        4usize
+        8usize
     } else {
-        10usize
+        14usize
     };
 
     let mut angles: Vec<f64> = Vec::with_capacity(max_ang);
+    let push_ang = |list: &mut Vec<f64>, raw: f64, cap: usize| {
+        if list.len() >= cap {
+            return;
+        }
+        let a = raw.rem_euclid(TAU);
+        if angle_allowed(prep, a)
+            && !list.iter().any(|&b| {
+                let d = (a - b).abs().rem_euclid(TAU);
+                d < 0.015 || (TAU - d) < 0.015
+            })
+        {
+            list.push(a);
+        }
+    };
+
     if let Some(sp) = &pp.self_pair {
-        angles.push(sp.base_theta);
-        if angles.len() < max_ang && (sp.partner_theta - sp.base_theta).abs() > 0.01 {
-            angles.push(sp.partner_theta);
+        push_ang(&mut angles, sp.base_theta, max_ang);
+        push_ang(&mut angles, sp.partner_theta, max_ang);
+        if continuous {
+            // Include orthogonal +90 / +270 deg rotations for 90-deg Tail Morphing & top-shelf tucking
+            push_ang(&mut angles, sp.base_theta + FRAC_PI_2, max_ang);
+            push_ang(&mut angles, sp.base_theta + PI + FRAC_PI_2, max_ang);
+        }
+    }
+    if let Some(&a0) = pp.candidate_angles.first() {
+        if continuous {
+            push_ang(&mut angles, a0, max_ang);
+            push_ang(&mut angles, a0 + FRAC_PI_2, max_ang);
+            push_ang(&mut angles, a0 + PI, max_ang);
+            push_ang(&mut angles, a0 + PI + FRAC_PI_2, max_ang);
         }
     }
     for &a in &pp.candidate_angles {
         if angles.len() >= max_ang {
             break;
         }
-        if !angles.iter().any(|&b| {
-            let d = (a - b).abs().rem_euclid(TAU);
-            d < 0.01 || (TAU - d) < 0.01
-        }) {
-            angles.push(a);
-        }
+        push_ang(&mut angles, a, max_ang);
     }
 
     let mut protos = Vec::with_capacity(angles.len());
@@ -1940,7 +2181,8 @@ pub fn pack_lattice_for_n(
     });
     // In 4 of 12 variants (`3, 7, 10, 11`), demote `quantity == 1` panels into free single-piece shelf/tail tuckers
     // so e.g. 150..180 mm tall single yokes/legs glide across the 180..240 mm top shelves above `q >= 2` bands!
-    let tuck_q1_panels = has_multi_q_major && (variant % 4 == 3 || variant == 10);
+    let tuck_q1_panels = has_multi_q_major && (variant % 4 == 3 || variant == 10 || variant == 17);
+    let tuck_slender_strips = variant % 5 == 4;
 
     let mut is_arc_spec = vec![false; prep.pieces.len()];
     let mut lattice_specs = Vec::new();
@@ -1953,12 +2195,18 @@ pub fn pack_lattice_for_n(
         }
         let curved = detect_curved_arc_chord(prep, s).is_some();
         is_arc_spec[s] = curved;
+        let is_slender_strip = !curved
+            && !cells[s].is_empty()
+            && cells[s][0].comb_h < 135.0
+            && cells[s][0].comb_w > cells[s][0].comb_h * 3.0
+            && prep.pieces[s].area * (q as f64) < set_area * 0.055;
         let is_lat = !cells[s].is_empty()
             && n_sets * q >= 3
             && !(tuck_q1_panels && q == 1 && !curved)
+            && !(tuck_slender_strips && is_slender_strip)
             && (all_small
                 || prep.pieces[s].area * (q as f64) >= area_gate
-                || (curved && prep.pieces[s].area * (q as f64) >= set_area * 0.012));
+                || (curved && prep.pieces[s].area * (q as f64) >= set_area * 0.003));
         if is_lat {
             if curved {
                 arc_specs.push(s);
@@ -1973,8 +2221,9 @@ pub fn pack_lattice_for_n(
         return None;
     }
 
-    // Order lattice bands according to `variant`
-    match variant % 6 {
+    // Order lattice bands according to `variant` (20 diversified V7 variants)
+    let est_w = prep.problem.width;
+    match variant % 7 {
         0 | 1 => {
             lattice_specs.sort_by(|&a, &b| {
                 let ta = prep.pieces[a].area * (prep.problem.pieces[a].quantity as f64);
@@ -1983,7 +2232,7 @@ pub fn pack_lattice_for_n(
             });
         }
         2 => {
-            // Shelf-donor bands (usable 110..380 mm top shelf) first so later bands pour into their top shelves!
+            // Shelf-donor bands (usable 95..420 mm top shelf) first so later bands pour into their top shelves!
             lattice_specs.sort_by(|&a, &b| {
                 let sa = cells[a][0].top_shelf_h;
                 let sb = cells[b][0].top_shelf_h;
@@ -1998,7 +2247,7 @@ pub fn pack_lattice_for_n(
             });
         }
         3 => {
-            // Smallest major bands first -> largest panel last so its tail stragglers rotate 90 deg at the right edge
+            // Smallest major bands first -> largest panel last so its tail stragglers morph 90 deg at the right edge
             lattice_specs.sort_by(|&a, &b| {
                 prep.pieces[a]
                     .area
@@ -2013,6 +2262,16 @@ pub fn pack_lattice_for_n(
                     .strip_density
                     .partial_cmp(&cells[a][0].strip_density)
                     .unwrap()
+            });
+        }
+        5 => {
+            // Lowest finite-band waste ratio first (`area / finite_band_dx_per_piece`)
+            lattice_specs.sort_by(|&a, &b| {
+                let ca = n_sets * prep.problem.pieces[a].quantity.max(1);
+                let cb = n_sets * prep.problem.pieces[b].quantity.max(1);
+                let eff_a = prep.pieces[a].area / finite_band_dx_per_piece(&cells[a][0], ca, est_w, 1e-4).max(1.0);
+                let eff_b = prep.pieces[b].area / finite_band_dx_per_piece(&cells[b][0], cb, est_w, 1e-4).max(1.0);
+                eff_b.partial_cmp(&eff_a).unwrap()
             });
         }
         _ => {
@@ -2346,13 +2605,14 @@ pub fn pack_lattice_for_n(
         }
 
         consumed[spec_idx] = true;
-        let mut best_band: Option<(f64, usize, Vec<PlacedInstance>, f64)> = None;
+        let mut best_band: Option<(f64, usize, Vec<PlacedInstance>, f64, f64, f64)> = None;
 
-        let max_cells_try = cells[spec_idx].len().min(if total_pieces > 500 { 2 } else { 3 });
+        let max_cells_try = cells[spec_idx].len().min(if total_pieces > 550 { 2 } else { 4 });
+        let prefer_ceiling = variant >= 4 && ((band_pos + variant) % 2 == 1);
         for ci in 0..max_cells_try {
             let pick_idx = if prefer_bulk_cell && cells[spec_idx].len() > 1 {
                 (cells[spec_idx].len() - 1 - ci) % cells[spec_idx].len()
-            } else if variant >= 6 {
+            } else if variant >= 12 {
                 (ci + variant + band_pos) % cells[spec_idx].len()
             } else {
                 ci
@@ -2360,6 +2620,7 @@ pub fn pack_lattice_for_n(
             let cell = &cells[spec_idx][pick_idx];
             let ux = cell.u.x.max(1.0);
             let vy = cell.v.y.max(1.0);
+            let cell_theta = cell.members[0].tf.theta;
 
             let seam_ox = if prev_max_x > 1.0 {
                 (prev_max_x + safe_gap + 0.5).rem_euclid(ux)
@@ -2379,12 +2640,23 @@ pub fn pack_lattice_for_n(
             let est_rows = (((w - 2.0 * margin) / vy).floor() as isize).max(0);
             let top_oy =
                 (w - margin - 1e-5 - top_m - (est_rows as f64) * vy).rem_euclid(vy) + margin;
-            let y_phases = [
-                margin + 1e-5,
-                top_oy,
-                margin + 0.35 * vy,
-                margin + 0.70 * vy,
-            ];
+            // Alternate floor (`y = 0`) vs ceiling (`y = W`) alignment across bands so vertical remainder
+            // ribbons don't accumulate 100% along `y = 1400..1500 mm`!
+            let y_phases = if prefer_ceiling {
+                [
+                    top_oy,
+                    margin + 1e-5,
+                    margin + 0.35 * vy,
+                    margin + 0.70 * vy,
+                ]
+            } else {
+                [
+                    margin + 1e-5,
+                    top_oy,
+                    margin + 0.35 * vy,
+                    margin + 0.70 * vy,
+                ]
+            };
 
             let n_xp = if ux < 90.0 { 2 } else { 3 };
             let n_yp = if vy < 90.0 { 2 } else { 4 };
@@ -2409,49 +2681,47 @@ pub fn pack_lattice_for_n(
                         continue;
                     }
                     let got = trial_sites.len();
-                    let max_defer = (need / 4).clamp(1, 6);
+                    let max_defer = (need / 4).clamp(1, 7);
                     if got + max_defer < need {
                         continue;
                     }
                     let end_x = trial_sites.last().unwrap().aabb.max_x;
-                    // Rank primarily by placing more pieces (`got`), then smaller `end_x`
                     let better = match &best_band {
                         None => true,
-                        Some((b_end, b_got, _, _)) => {
+                        Some((b_end, b_got, _, _, _, _)) => {
                             got > *b_got || (got == *b_got && end_x + 0.5 < *b_end)
                         }
                     };
                     if better {
-                        best_band = Some((end_x, got, trial_sites.clone(), ux));
+                        best_band = Some((end_x, got, trial_sites.clone(), ux, vy, cell_theta));
                     }
                 }
             }
         }
 
-        let (_, _, mut band_insts, band_ux) = best_band.take()?;
+        let (_, _, mut band_insts, band_ux, band_vy, band_theta) = best_band.take()?;
+        let orig_full_len = band_insts.len();
 
-        // Partial-column straggler trim:
-        // - `variant % 3 == 1`: trim up to 5 stragglers on EVERY band so interior bands end on a razor-flat vertical seam
-        //   (eliminates 350-450 mm empty partial columns between bands and merges all stragglers into one dense mixed tail!).
-        // - other odd variants: trim 1..=2 stragglers near the right end.
-        let trim_all_cols = variant % 3 == 1;
+        // Partial-column straggler trim + 90-deg Tail Morphing trigger:
+        // Eliminates whole-column X jumps caused by 1..=7 remainder pieces at the end of a band.
+        let trim_all_cols = variant % 3 == 1 || variant >= 14;
         if (trim_stragglers || trim_all_cols) && band_insts.len() == need && need >= 5 {
             let max_r = if trim_all_cols {
-                (need / 4).clamp(2, 5).min(need - 2)
+                (need / 4).clamp(2, 7).min(need - 2)
             } else {
-                2usize.min(need - 2)
+                3usize.min(need - 2)
             };
             let jump_thresh = if trim_all_cols {
-                (0.45 * band_ux).max(115.0)
+                (0.42 * band_ux).max(105.0)
             } else {
-                (0.55 * band_ux).max(150.0)
+                (0.52 * band_ux).max(140.0)
             };
             for r in (1..=max_r).rev() {
                 let tail_x = band_insts[need - 1].aabb.max_x;
                 let prev_x = band_insts[need - 1 - r].aabb.max_x;
                 if tail_x - prev_x > jump_thresh
                     && (trim_all_cols
-                        || tail_x > max_sheet_len - 650.0
+                        || tail_x > max_sheet_len - 720.0
                         || band_pos + 1 == lattice_specs.len())
                 {
                     band_insts.truncate(need - r);
@@ -2463,6 +2733,7 @@ pub fn pack_lattice_for_n(
         // Split top-shelf pieces (`max_x <= prev_max_x + 15`) from main seam body so top-shelf pieces
         // near `x = 0` never block the main body from sliding flush against `prev_max_x`!
         let mut band_top_y = 0.0_f64;
+        let mut band_min_y = w;
         let placed_cnt = band_insts.len();
         let mut shelf_part = Vec::new();
         let mut body_part = Vec::with_capacity(placed_cnt);
@@ -2495,9 +2766,8 @@ pub fn pack_lattice_for_n(
             for mut inst in shelf_part {
                 inst.set_id = (copy_cursor / q) + 1;
                 copy_cursor += 1;
-                if inst.aabb.max_y > band_top_y {
-                    band_top_y = inst.aabb.max_y;
-                }
+                band_top_y = band_top_y.max(inst.aabb.max_y);
+                band_min_y = band_min_y.min(inst.aabb.min_y);
                 let id = placed.len();
                 grid.upsert(id, inst.aabb);
                 placed.push(inst);
@@ -2511,17 +2781,33 @@ pub fn pack_lattice_for_n(
             &[],
             &mut grid,
             &mut cands,
-            band_ux * 1.25,
+            band_ux * 1.35,
             margin,
             safe_gap,
             deadline,
         );
+        // Per-row staircase seam interlocking: tuck individual rows of `body_part` into concave bays of `placed`
+        if variant % 4 != 2 && !placed.is_empty() {
+            slide_rows_into_seam(
+                prep,
+                &mut body_part,
+                &placed,
+                band_vy,
+                &mut grid,
+                &mut cands,
+                band_ux * 1.25,
+                margin,
+                safe_gap,
+                deadline,
+            );
+        }
+        let mut body_end_x = prev_max_x;
         for mut inst in body_part {
             inst.set_id = (copy_cursor / q) + 1;
             copy_cursor += 1;
-            if inst.aabb.max_y > band_top_y {
-                band_top_y = inst.aabb.max_y;
-            }
+            band_top_y = band_top_y.max(inst.aabb.max_y);
+            band_min_y = band_min_y.min(inst.aabb.min_y);
+            body_end_x = body_end_x.max(inst.aabb.max_x);
             let id = placed.len();
             grid.upsert(id, inst.aabb);
             placed.push(inst);
@@ -2529,7 +2815,63 @@ pub fn pack_lattice_for_n(
         if band_top_y > 50.0 && band_top_y < w - 35.0 {
             shelf_ys.push(band_top_y);
         }
-        for copy_idx in placed_cnt..need {
+        if band_min_y > 35.0 && band_min_y < w - 50.0 {
+            shelf_ys.push(margin);
+        }
+
+        // 90-deg Orthogonal Tail Morphing: if stragglers were trimmed (`copy_cursor < orig_full_len`),
+        // immediately try capping the flat seam with the reserved ~90-deg orthogonal cell if it saves >= 18 mm!
+        if copy_cursor < need && orig_full_len == need && variant % 3 != 2 && !is_arc_spec[spec_idx] {
+            let rem_tail = need - copy_cursor;
+            if let Some(orth_cell) = cells[spec_idx]
+                .iter()
+                .find(|c| (c.members[0].tf.theta - band_theta).sin().abs() >= 0.65)
+            {
+                let ox_orth = (body_end_x + safe_gap + 0.5).rem_euclid(orth_cell.u.x.max(1.0));
+                collect_lattice_sites(
+                    prep,
+                    orth_cell,
+                    ox_orth,
+                    margin + 1e-5,
+                    rem_tail,
+                    max_sheet_len,
+                    margin,
+                    safe_gap,
+                    &placed,
+                    &mut grid,
+                    &mut cands,
+                    &mut trial_sites,
+                    deadline,
+                );
+                if trial_sites.len() == rem_tail {
+                    let mut cap_insts = std::mem::take(&mut trial_sites);
+                    slide_band_left(
+                        prep,
+                        &mut cap_insts,
+                        &placed,
+                        &[],
+                        &mut grid,
+                        &mut cands,
+                        orth_cell.u.x * 1.35,
+                        margin,
+                        safe_gap,
+                        deadline,
+                    );
+                    let cap_end_x = layout_used_max_x(&cap_insts);
+                    if cap_end_x <= body_end_x + band_ux * 0.58 {
+                        for mut inst in cap_insts {
+                            inst.set_id = (copy_cursor / q) + 1;
+                            copy_cursor += 1;
+                            let id = placed.len();
+                            grid.upsert(id, inst.aabb);
+                            placed.push(inst);
+                        }
+                    }
+                }
+            }
+        }
+
+        for copy_idx in copy_cursor..need {
             deferred_items.push((spec_idx, (copy_idx / q) + 1));
         }
     }
@@ -2588,8 +2930,9 @@ pub fn pack_lattice_for_n(
         if !instance_inside_sheet_len(&inst, prep, max_sheet_len, margin, safe_gap) {
             return None;
         }
-        // Monotonic cursor: future identical pieces cannot finish >25 mm left of `inst.aabb.max_x`
-        let next_start = (inst.aabb.max_x - 26.0 - max_pw_by_spec[spec_idx]).max(0.0);
+        // Conservative monotonic cursor: allow slightly narrower rotated prototypes to still probe
+        // interior seam pockets slightly left of `inst.aabb.min_x`!
+        let next_start = (inst.aabb.min_x - 42.0 - max_pw_by_spec[spec_idx]).max(0.0);
         if next_start > start_x0_by_spec[spec_idx] {
             start_x0_by_spec[spec_idx] = next_start;
         }
@@ -2647,33 +2990,19 @@ fn try_variants_for_n(
         .min_by(|a, b| layout_used_max_x(a).partial_cmp(&layout_used_max_x(b)).unwrap())
 }
 
-/// Stage 1C entry point: precomputes per-spec lattice cells (reused by Stage 2 `LatticeSeed`)
-/// and searches for the highest valid `n` (with minimum `used_max_x`) inside `deadline`.
-pub fn build_and_solve_lattice(
+/// Searches for the highest valid `n` (with minimum `used_max_x`) across V7's 20 lattice band variants
+/// using precomputed `cells`. Separated from `compute_all_lattice_cells` so Stage 1C never starves cell angles.
+pub fn solve_from_cells(
     prep: &PreparedProblem,
+    cells: &[Vec<LatticeCell>],
     deadline: Instant,
-) -> (Vec<Vec<LatticeCell>>, Vec<PlacedInstance>) {
-    let now = Instant::now();
-    if prep.n_max_strict == 0 || now >= deadline {
-        return (Vec::new(), Vec::new());
-    }
-    let max_copies = prep
-        .problem
-        .pieces
-        .iter()
-        .map(|p| p.quantity * prep.n_max_strict)
-        .max()
-        .unwrap_or(0);
-    if max_copies < 3 {
-        return (Vec::new(), Vec::new());
-    }
-
-    let rem = deadline.saturating_duration_since(now);
-    let cell_deadline = (now + Duration::from_secs_f64((rem.as_secs_f64() * 0.38).clamp(0.08, 2.50)))
-        .min(deadline);
-    let cells = compute_all_lattice_cells(prep, cell_deadline);
-    if cells.iter().all(|c| c.is_empty()) || Instant::now() >= deadline {
-        return (cells, Vec::new());
+) -> Vec<PlacedInstance> {
+    if prep.n_max_strict == 0
+        || cells.is_empty()
+        || cells.iter().all(|c| c.is_empty())
+        || Instant::now() >= deadline
+    {
+        return Vec::new();
     }
 
     // Area-weighted strip density estimate for initial `n`
@@ -2696,21 +3025,21 @@ pub fn build_and_solve_lattice(
         .clamp(1, prep.n_max_strict);
 
     let sheet_l = prep.problem.length;
-    let probe_vars = 6usize;
+    let probe_vars = 8usize;
+    let full_vars = 20usize;
     let mut best_n = 0usize;
     let mut best_layout = Vec::new();
 
-    if let Some(lay) = try_variants_for_n(prep, &cells, n_est, probe_vars, deadline) {
+    if let Some(lay) = try_variants_for_n(prep, cells, n_est, probe_vars, deadline) {
         let ux = layout_used_max_x(&lay);
         best_n = n_est;
         best_layout = lay;
-        // Secant jump bracket from measured `ux` instead of stepping +1 from 4700 mm
         let mut lo = n_est + 1;
-        let mut hi = (((n_est as f64) * (sheet_l * 1.05) / ux.max(100.0)).ceil() as usize)
+        let mut hi = (((n_est as f64) * (sheet_l * 1.055) / ux.max(100.0)).ceil() as usize)
             .clamp(lo, prep.n_max_strict);
         while lo <= hi && Instant::now() < deadline {
             let mid = lo + (hi - lo) / 2;
-            if let Some(higher) = try_variants_for_n(prep, &cells, mid, probe_vars, deadline) {
+            if let Some(higher) = try_variants_for_n(prep, cells, mid, probe_vars, deadline) {
                 best_n = mid;
                 best_layout = higher;
                 lo = mid + 1;
@@ -2726,7 +3055,7 @@ pub fn build_and_solve_lattice(
         let mut hi = n_est.saturating_sub(1);
         while lo <= hi && Instant::now() < deadline {
             let mid = lo + (hi - lo) / 2;
-            if let Some(lay) = try_variants_for_n(prep, &cells, mid, probe_vars, deadline) {
+            if let Some(lay) = try_variants_for_n(prep, cells, mid, probe_vars, deadline) {
                 best_n = mid;
                 best_layout = lay;
                 lo = mid + 1;
@@ -2739,32 +3068,33 @@ pub fn build_and_solve_lattice(
         }
     }
 
-    // Polish winning `best_n` across all 12 variants (including dual-lane W-splits & hetero pairs)
-    // for minimum `used_max_x`, then probe `best_n + 1` with 12 variants + short near-valid repair!
+    // Polish winning `best_n` across all 20 V7 variants (row-seam nesting, 90-deg tail morph,
+    // ceiling/floor alternation, dual-lane W-splits & hetero pockets), and probe `best_n + 1` (+2)!
     if best_n > 0 && Instant::now() < deadline {
-        if best_n < prep.n_max_strict {
-            if let Some(higher) = try_variants_for_n(prep, &cells, best_n + 1, 12, deadline) {
+        while best_n < prep.n_max_strict && Instant::now() < deadline {
+            if let Some(higher) = try_variants_for_n(prep, cells, best_n + 1, full_vars, deadline) {
                 best_n += 1;
                 best_layout = higher;
-            } else if Instant::now() + Duration::from_millis(380) < deadline {
-                // Repair instead of Reject: if `best_n + 1` fits within `sheet_l + 18 mm`,
-                // run a short (280 ms) local Sparrow repair to nudge it cleanly into `[0, sheet_l]`!
-                let probe_dl = (Instant::now() + Duration::from_millis(160)).min(deadline);
-                let near_cand = (0..6usize)
+                continue;
+            }
+            if Instant::now() + Duration::from_millis(420) < deadline {
+                // Repair instead of Reject: if `best_n + 1` fits within `sheet_l + 32 mm`,
+                // run a short (340 ms) local Sparrow repair to nudge it cleanly into `[0, sheet_l]`!
+                let probe_dl = (Instant::now() + Duration::from_millis(220)).min(deadline);
+                let near_cand = [0usize, 1, 5, 8, 9, 10, 11, 14, 15, 18]
                     .into_par_iter()
-                    .filter_map(|i| {
-                        let v = [0, 1, 8, 9, 10, 11][i];
+                    .filter_map(|v| {
                         let insts = pack_lattice_for_n(
                             prep,
-                            &cells,
+                            cells,
                             best_n + 1,
-                            sheet_l + 18.0,
+                            sheet_l + 32.0,
                             v,
                             None,
                             probe_dl,
                         )?;
                         let mx = layout_used_max_x(&insts);
-                        if mx <= sheet_l + 18.0 {
+                        if mx <= sheet_l + 32.0 {
                             Some((mx, insts))
                         } else {
                             None
@@ -2776,17 +3106,19 @@ pub fn build_and_solve_lattice(
                         prep,
                         &cand,
                         best_n + 1,
-                        Duration::from_millis(280),
+                        Duration::from_millis(340),
                         deadline,
                     ) {
                         best_n += 1;
                         best_layout = rep_insts;
+                        continue;
                     }
                 }
             }
+            break;
         }
         if Instant::now() < deadline {
-            if let Some(tighter) = try_variants_for_n(prep, &cells, best_n, 12, deadline) {
+            if let Some(tighter) = try_variants_for_n(prep, cells, best_n, full_vars, deadline) {
                 if best_layout.is_empty()
                     || layout_used_max_x(&tighter) < layout_used_max_x(&best_layout)
                 {
@@ -2796,6 +3128,34 @@ pub fn build_and_solve_lattice(
         }
     }
 
+    best_layout
+}
+
+/// Combined Stage 1C entry point (backwards-compatible wrapper over `compute_all_lattice_cells` + `solve_from_cells`).
+pub fn build_and_solve_lattice(
+    prep: &PreparedProblem,
+    deadline: Instant,
+) -> (Vec<Vec<LatticeCell>>, Vec<PlacedInstance>) {
+    let now = Instant::now();
+    if prep.n_max_strict == 0 || now >= deadline {
+        return (Vec::new(), Vec::new());
+    }
+    let max_copies = prep
+        .problem
+        .pieces
+        .iter()
+        .map(|p| p.quantity * prep.n_max_strict)
+        .max()
+        .unwrap_or(0);
+    if max_copies < 3 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let rem = deadline.saturating_duration_since(now);
+    let cell_deadline = (now + Duration::from_secs_f64((rem.as_secs_f64() * 0.42).clamp(0.10, 4.50)))
+        .min(deadline);
+    let cells = compute_all_lattice_cells(prep, cell_deadline);
+    let best_layout = solve_from_cells(prep, &cells, deadline);
     (cells, best_layout)
 }
 
@@ -3100,5 +3460,56 @@ mod tests {
         let sol = instances_to_solution(&prep, &packed);
         let rep = verify_solution(&prob, &sol);
         assert!(rep.valid && rep.n == 12, "errors: {:?}", rep.errors);
+    }
+
+    #[test]
+    fn slide_rows_into_seam_nests_independent_rows_into_staircase_pockets() {
+        let json = r#"{
+            "L": 2000, "W": 800,
+            "pieces": [
+                {"id": "R", "quantity": 2, "vertices": [[0,0],[200,0],[200,140],[0,140]]}
+            ]
+        }"#;
+        let prob = read_problem_str(json).unwrap();
+        let prep = PreparedProblem::new(prob);
+        let safe_gap = STAGE1_SAFE_GAP;
+        let margin = 1e-4;
+
+        // Placed staircase: bottom row reaches x=420, top row only reaches x=210
+        let p_bot = build_instance(&prep, 0, 1, RigidTransform::new(0.0, 220.0, 10.0));
+        let p_top = build_instance(&prep, 0, 1, RigidTransform::new(0.0, 10.0, 200.0));
+        let placed = vec![p_bot, p_top];
+        let mut grid = SpatialIndex::new(2200.0, 800.0, 120.0, 8);
+        for (i, inst) in placed.iter().enumerate() {
+            grid.upsert(i, inst.aabb);
+        }
+        let mut cands = Vec::new();
+
+        // New band starts aligned at x=425 on both rows
+        let mut band = vec![
+            build_instance(&prep, 0, 2, RigidTransform::new(0.0, 425.0, 10.0)),
+            build_instance(&prep, 0, 2, RigidTransform::new(0.0, 425.0, 200.0)),
+        ];
+        slide_rows_into_seam(
+            &prep,
+            &mut band,
+            &placed,
+            190.0,
+            &mut grid,
+            &mut cands,
+            250.0,
+            margin,
+            safe_gap,
+            Instant::now() + Duration::from_secs(2),
+        );
+
+        // Bottom row stays >= 421.001, while top row slides deep left into the x=211.001 pocket!
+        assert!(band[0].aabb.min_x >= 420.0 + safe_gap - 1e-3);
+        assert!(
+            band[1].aabb.min_x < 230.0 && band[1].aabb.min_x >= 210.0 + safe_gap - 1e-3,
+            "expected top row to nest into staircase pocket (~211 mm), got {:.3}",
+            band[1].aabb.min_x
+        );
+        assert!(exact_instances_dist(&band[0], &band[1], &prep) >= safe_gap - 1e-4);
     }
 }

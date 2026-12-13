@@ -691,7 +691,9 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     };
     let soft_budget = Duration::from_secs_f64(safe_secs);
     let deadline = start + soft_budget;
-    let prep_cap = Duration::from_secs_f64((safe_secs * 0.14).clamp(0.12, 0.90));
+    let num_threads = rayon::current_num_threads().max(1);
+    let thread_scale = (8.0 / (num_threads as f64)).clamp(0.65, 2.20);
+    let prep_cap = Duration::from_secs_f64((safe_secs * 0.10 * thread_scale).clamp(0.14, 2.60));
     let prep = PreparedProblem::new_with_deadline(problem.clone(), (start + prep_cap).min(deadline));
     if prep.n_max_strict == 0 {
         let rep = verify_solution(problem, &Solution::empty());
@@ -711,33 +713,9 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     let mut best_n = 0usize;
     let mut best_used_max_x = f64::INFINITY;
 
-    // --- STAGE 1A + 1C: Parallel Periodic Strip Tiling + Type-Homogeneous Lattice Band Nesting ---
-    let now_after_prep = Instant::now();
-    let tiling_cap = Duration::from_secs_f64((safe_secs * 0.25).clamp(0.35, 3.8));
-    let tiling_deadline = (now_after_prep + tiling_cap).min(deadline);
-    let (tiling_candidates, (lattice_cells, lattice_cand)) = rayon::join(
-        || {
-            [0usize, 1, 2, 3]
-                .par_iter()
-                .map(|&stride| tiling::solve_periodic_tiling(&prep, stride, tiling_deadline))
-                .collect::<Vec<_>>()
-        },
-        || lattice::build_and_solve_lattice(&prep, tiling_deadline),
-    );
-    if std::env::var_os("FABRIC_NEST_TRACE").is_some() && !lattice_cand.is_empty() {
-        eprintln!(
-            "[trace] stage1c lattice n={} used_max_x={:.1}",
-            lattice_cand.len() / prep.pieces_per_set.max(1),
-            layout_used_max_x(&lattice_cand)
-        );
-    }
-
-    for cand in tiling_candidates
-        .into_iter()
-        .chain(std::iter::once(lattice_cand))
-    {
+    let mut consider_stage1_cand = |cand: Vec<PlacedInstance>| {
         if cand.is_empty() {
-            continue;
+            return;
         }
         let n_cand = cand.len() / prep.pieces_per_set;
         let cand_max_x = layout_used_max_x(&cand);
@@ -784,6 +762,47 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                     }
                 }
             }
+        }
+    };
+
+    // --- STAGE 1C: Dedicated Uncontested Lattice Cell Synthesis + Multi-Band V7 Nesting ---
+    // Running 1C with full Rayon threads before 1A prevents 4-vCPU starvation where 1C timed out mid-angle-sweep.
+    let now_s1c = Instant::now();
+    let cell_cap = Duration::from_secs_f64((safe_secs * 0.085 * thread_scale).clamp(0.20, 7.20));
+    let lattice_cells =
+        lattice::compute_all_lattice_cells(&prep, (now_s1c + cell_cap).min(deadline));
+    let now_lat_pack = Instant::now();
+    let lat_pack_cap =
+        Duration::from_secs_f64((safe_secs * 0.125 * thread_scale).clamp(0.25, 8.20));
+    let lattice_cand = lattice::solve_from_cells(
+        &prep,
+        &lattice_cells,
+        (now_lat_pack + lat_pack_cap).min(deadline),
+    );
+    if std::env::var_os("FABRIC_NEST_TRACE").is_some() && !lattice_cand.is_empty() {
+        eprintln!(
+            "[trace] stage1c lattice n={} used_max_x={:.1}",
+            lattice_cand.len() / prep.pieces_per_set.max(1),
+            layout_used_max_x(&lattice_cand)
+        );
+    }
+    consider_stage1_cand(lattice_cand);
+
+    // --- STAGE 1A: Parallel Periodic Strip Tiling (run when 1C hasn't already locked high utilization) ---
+    let cur_util = ((best_n as f64) * problem.set_area()) / problem.sheet_area().max(1.0);
+    let now_s1a = Instant::now();
+    if best_n < prep.n_max_strict
+        && (best_n < 3 || cur_util < 0.865)
+        && now_s1a + Duration::from_millis(100) < deadline
+    {
+        let s1a_cap = Duration::from_secs_f64((safe_secs * 0.09 * thread_scale).clamp(0.20, 2.80));
+        let tiling_deadline = (now_s1a + s1a_cap).min(deadline);
+        let tiling_candidates: Vec<Vec<PlacedInstance>> = [0usize, 1, 2, 3]
+            .par_iter()
+            .map(|&stride| tiling::solve_periodic_tiling(&prep, stride, tiling_deadline))
+            .collect();
+        for cand in tiling_candidates {
+            consider_stage1_cand(cand);
         }
     }
 
