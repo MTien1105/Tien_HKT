@@ -52,14 +52,6 @@ jobs:
         working-directory: fabric-nest
         run: cargo build --release --locked
 
-      - name: Upload compiled Linux release binary for matrix shards
-        if: github.event_name == 'workflow_dispatch' && inputs.run_full_1000 == true
-        uses: actions/upload-artifact@v4
-        with:
-          name: fabric-nest-bin
-          path: fabric-nest/target/release/fabric-nest
-          retention-days: 3
-
       - name: Verify 52 stress_tests
         run: |
           python3 tools/benchmark.py \
@@ -71,6 +63,7 @@ jobs:
             --csv /tmp/stress.csv
 
       - name: Run 25-file diagnostic & stratified train A/B benchmark (30s)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_full_1000 == true) }}
         run: |
           mkdir -p /tmp/ab25_in
           for id in 000000 000012 000020 000043 000052 000056 000100 000105 000134 000181 \
