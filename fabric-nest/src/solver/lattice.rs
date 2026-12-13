@@ -1148,15 +1148,11 @@ pub fn best_cells_for_spec(
     };
 
     let mut selected = Vec::with_capacity(k);
-    all_cells.sort_by(|a, b| {
-        let sa = overhang_adjusted_strip_density(a, est_copies, sheet_w, 1e-4);
-        let sb = overhang_adjusted_strip_density(b, est_copies, sheet_w, 1e-4);
-        if (sa - sb).abs() > 1e-4 {
-            sb.partial_cmp(&sa).unwrap()
-        } else {
-            a.members.len().cmp(&b.members.len())
-        }
-    });
+    let strip_key = |c: &LatticeCell| -> f64 {
+        overhang_adjusted_strip_density(c, est_copies, sheet_w, 1e-4)
+            - (c.members.len() as f64) * 5e-5
+    };
+    all_cells.sort_by(|a, b| strip_key(b).total_cmp(&strip_key(a)));
     let strip_quota = ((k * 3) / 5).max(2).min(k);
     for c in &all_cells {
         if selected.len() >= strip_quota {
@@ -1167,13 +1163,8 @@ pub fn best_cells_for_spec(
         }
     }
 
-    all_cells.sort_by(|a, b| {
-        if (a.bulk_density - b.bulk_density).abs() > 1e-4 {
-            b.bulk_density.partial_cmp(&a.bulk_density).unwrap()
-        } else {
-            a.members.len().cmp(&b.members.len())
-        }
-    });
+    let bulk_key = |c: &LatticeCell| -> f64 { c.bulk_density - (c.members.len() as f64) * 5e-5 };
+    all_cells.sort_by(|a, b| bulk_key(b).total_cmp(&bulk_key(a)));
     let bulk_quota = k.saturating_sub(1).max(strip_quota);
     for c in &all_cells {
         if selected.len() >= bulk_quota {
