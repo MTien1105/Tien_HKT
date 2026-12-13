@@ -751,7 +751,7 @@ pub(crate) fn decompose_demand_into_bricks(
         }
     }
 
-    if mode < 2 {
+    if mode == 4 {
         // Pre-dock remaining concave pocket mates (`Conv(Host) \ Host`) into zero-area composite bricks
         let mut hosts: Vec<usize> = (0..prep.pieces.len()).filter(|&s| rem[s] > 0).collect();
         hosts.sort_by(|&a, &b| prep.pieces[b].area.total_cmp(&prep.pieces[a].area));
