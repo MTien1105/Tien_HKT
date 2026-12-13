@@ -1671,6 +1671,7 @@ fn pick_low_density_seam(insts: &[PlacedInstance], best_len: f64, rng: &mut StdR
 /// - Mode B: Alternates Frontier-Only StripShrink and Low-Density Band-Seam Squeeze with a 650 ms per-round cap.
 ///
 /// Publishes every verified shorter layout monotonically into `shared.publish_shortest_prev`.
+#[cfg(test)]
 fn run_compress_worker(
     prep: &PreparedProblem,
     lattice_cells: &[Vec<crate::solver::lattice::LatticeCell>],
