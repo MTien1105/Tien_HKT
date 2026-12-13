@@ -265,6 +265,22 @@ pub struct PocketMateTemplate {
     pub saved_area: f64,
 }
 
+/// Precomputed heterogeneous 2-panel super-brick `(spec_a @ theta_a, spec_b @ theta_b + offset_b)`:
+/// captures chiral left/right garment pairs (mirror panels supplied as separate piece specs) and
+/// complementary tapered panels under pure rigid `SO(2)` rotation (zero flipping).
+#[derive(Clone, Debug)]
+pub struct PeerPairTemplate {
+    pub spec_a: usize,
+    pub spec_b: usize,
+    pub theta_a: f64,
+    pub theta_b: f64,
+    pub offset_b: Vec2,
+    pub comb_w: f64,
+    pub comb_h: f64,
+    pub combined_fill: f64,
+    pub fill_gain: f64,
+}
+
 #[inline]
 fn angle_near(a: f64, b: f64, tol: f64) -> bool {
     let d = (a - b).abs().rem_euclid(std::f64::consts::TAU);
@@ -1250,6 +1266,346 @@ pub fn discover_pair_pocket_mate(
     best
 }
 
+/// Discovers a high-density 2-panel super-brick `(spec_a, spec_b)` across distinct peer panels
+/// (`0.40 <= area_b / area_a <= 2.50`), unlocking mirror-grade interlocking on chiral left/right
+/// garment panels without ever flipping coordinates.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_peer_panel_pair(
+    spec_a: usize,
+    poly_a: &[Vec2],
+    area_a: f64,
+    pivot_a: Vec2,
+    angles_a: &[f64],
+    spec_b: usize,
+    poly_b: &[Vec2],
+    area_b: f64,
+    pivot_b: Vec2,
+    angles_b: &[f64],
+    sheet_w: f64,
+    continuous_rot: bool,
+    safe_gap: f64,
+    deadline: Instant,
+) -> Option<PeerPairTemplate> {
+    if spec_a == spec_b
+        || poly_a.len() < 3
+        || poly_b.len() < 3
+        || angles_a.is_empty()
+        || angles_b.is_empty()
+        || Instant::now() >= deadline
+    {
+        return None;
+    }
+    let ratio = area_b / area_a.max(1.0);
+    if !(0.40..=2.50).contains(&ratio) {
+        return None;
+    }
+    let heavy = poly_a.len() + poly_b.len() > 130;
+
+    let mut thetas_a: Vec<f64> = Vec::with_capacity(4);
+    thetas_a.push(angles_a[0]);
+    if !continuous_rot {
+        for &a in angles_a.iter().skip(1).take(3) {
+            if !thetas_a.iter().any(|&x| angle_near(x, a, 0.02)) {
+                thetas_a.push(a);
+            }
+        }
+    } else if angles_a.len() > 4 {
+        thetas_a.push(angles_a[4]);
+    }
+
+    let mut thetas_b: Vec<f64> = Vec::with_capacity(14);
+    for &b in angles_b.iter().take(if heavy { 4 } else { 6 }) {
+        if !thetas_b.iter().any(|&x| angle_near(x, b, 0.015)) {
+            thetas_b.push(b);
+        }
+    }
+    if continuous_rot {
+        let b0 = angles_b[0];
+        let extra_degs: &[f64] = if heavy {
+            &[90.0, 180.0, 270.0]
+        } else {
+            &[90.0, 180.0, 270.0, -4.0, 4.0, 176.0, 184.0]
+        };
+        for &deg in extra_degs {
+            let cand = (b0 + deg.to_radians()).rem_euclid(std::f64::consts::TAU);
+            if !thetas_b.iter().any(|&x| angle_near(x, cand, 0.015)) {
+                thetas_b.push(cand);
+            }
+        }
+    }
+
+    let mut rot_a = Vec::with_capacity(poly_a.len());
+    let mut rot_b0 = Vec::with_capacity(poly_b.len());
+    let mut rot_b = Vec::with_capacity(poly_b.len());
+    let mut best: Option<(f64, PeerPairTemplate)> = None;
+
+    for &th_a in &thetas_a {
+        if Instant::now() >= deadline {
+            break;
+        }
+        RigidTransform::around_pivot(th_a, pivot_a, Vec2::ZERO).apply_into(poly_a, &mut rot_a);
+        let box_a = Aabb::from_points(&rot_a);
+        let wa = box_a.width().max(1e-3);
+        let ha = box_a.height().max(1e-3);
+        let fill_a = area_a / (wa * ha);
+
+        let mut chunks_a = [EdgeChunk::default(); MAX_EDGE_CHUNKS];
+        let na_c = build_edge_chunks(&rot_a, &mut chunks_a);
+        let ca = &chunks_a[..na_c];
+
+        for &th_b in &thetas_b {
+            if Instant::now() >= deadline {
+                break;
+            }
+            RigidTransform::around_pivot(th_b, pivot_b, Vec2::ZERO)
+                .apply_into(poly_b, &mut rot_b0);
+            let box_b0 = Aabb::from_points(&rot_b0);
+            let wb = box_b0.width().max(1e-3);
+            let hb = box_b0.height().max(1e-3);
+            let fill_b = area_b / (wb * hb);
+            if fill_a >= 0.85 && fill_b >= 0.85 {
+                continue;
+            }
+            let solo_fill = (area_a + area_b) / (wa * ha + wb * hb);
+            let base_align = Vec2::new(
+                0.5 * (box_a.min_x + box_a.max_x - box_b0.min_x - box_b0.max_x),
+                0.5 * (box_a.min_y + box_a.max_y - box_b0.min_y - box_b0.max_y),
+            );
+
+            // 1) Vertical docking (`dy` inward scan + bisection across X-alignment offsets + X snug)
+            let max_dy = 0.5 * (ha + hb) + safe_gap + 2.0;
+            let min_dy = -0.36 * ha.min(hb);
+            let v_fracs: &[f64] = if heavy {
+                &[-0.48, -0.24, 0.0, 0.24, 0.48]
+            } else {
+                &[-0.58, -0.44, -0.30, -0.16, -0.06, 0.0, 0.06, 0.16, 0.30, 0.44, 0.58]
+            };
+            let span_x = wa.max(wb);
+            for &fx in v_fracs {
+                for sgn in [1.0_f64, -1.0_f64] {
+                    RigidTransform::around_pivot(
+                        th_b,
+                        pivot_b,
+                        base_align + Vec2::new(fx * span_x, sgn * max_dy),
+                    )
+                    .apply_into(poly_b, &mut rot_b);
+                    if !poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                        continue;
+                    }
+                    let mut last_good = max_dy;
+                    let mut first_bad: Option<f64> = None;
+                    let scan_steps = if heavy { 12usize } else { 18usize };
+                    for step in 1..=scan_steps {
+                        let t = (step as f64) / (scan_steps as f64);
+                        let d_try = max_dy - t * (max_dy - min_dy);
+                        RigidTransform::around_pivot(
+                            th_b,
+                            pivot_b,
+                            base_align + Vec2::new(fx * span_x, sgn * d_try),
+                        )
+                        .apply_into(poly_b, &mut rot_b);
+                        if poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                            last_good = d_try;
+                        } else {
+                            first_bad = Some(d_try);
+                            break;
+                        }
+                    }
+                    let mut hi = last_good;
+                    if let Some(mut lo) = first_bad {
+                        let b_steps = if heavy { 6 } else { 8 };
+                        for _ in 0..b_steps {
+                            let mid = 0.5 * (lo + hi);
+                            let off = base_align + Vec2::new(fx * span_x, sgn * mid);
+                            RigidTransform::around_pivot(th_b, pivot_b, off)
+                                .apply_into(poly_b, &mut rot_b);
+                            if poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                    }
+                    let mut off = base_align + Vec2::new(fx * span_x, sgn * hi);
+                    if fx.abs() > 1e-4 {
+                        let ortho = Vec2::new(-fx.signum(), 0.0);
+                        let mut og = 0.0_f64;
+                        let mut ob = fx.abs() * span_x;
+                        for _ in 0..6 {
+                            let mid = 0.5 * (og + ob);
+                            RigidTransform::around_pivot(th_b, pivot_b, off + ortho * mid)
+                                .apply_into(poly_b, &mut rot_b);
+                            if poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                                og = mid;
+                            } else {
+                                ob = mid;
+                            }
+                        }
+                        if og > 1e-4 {
+                            off = off + ortho * og;
+                        }
+                    }
+                    RigidTransform::around_pivot(th_b, pivot_b, off)
+                        .apply_into(poly_b, &mut rot_b);
+                    if !poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                        continue;
+                    }
+                    let box_b = Aabb::from_points(&rot_b);
+                    let comb = box_a.union(box_b);
+                    let cw = comb.width().max(1e-3);
+                    let ch = comb.height().max(1e-3);
+                    let fits_w = if continuous_rot {
+                        cw.min(ch) <= sheet_w - 1.0
+                    } else {
+                        ch <= sheet_w - 1.0
+                    };
+                    if !fits_w {
+                        continue;
+                    }
+                    let comb_fill = (area_a + area_b) / (cw * ch);
+                    let gain = comb_fill - solo_fill;
+                    let score = comb_fill + 0.35 * gain;
+                    if gain >= 0.042
+                        && comb_fill >= 0.72
+                        && best.as_ref().is_none_or(|(bs, _)| score > *bs)
+                    {
+                        best = Some((
+                            score,
+                            PeerPairTemplate {
+                                spec_a,
+                                spec_b,
+                                theta_a: th_a,
+                                theta_b: th_b,
+                                offset_b: off,
+                                comb_w: cw,
+                                comb_h: ch,
+                                combined_fill: comb_fill,
+                                fill_gain: gain,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            // 2) Horizontal docking (`dx` inward scan + bisection across Y-alignment offsets + Y snug)
+            let max_dx = 0.5 * (wa + wb) + safe_gap + 2.0;
+            let min_dx = -0.36 * wa.min(wb);
+            let h_fracs: &[f64] = if heavy {
+                &[-0.44, -0.22, 0.0, 0.22, 0.44]
+            } else {
+                &[-0.55, -0.38, -0.20, 0.0, 0.20, 0.38, 0.55]
+            };
+            let span_y = ha.max(hb);
+            for &fy in h_fracs {
+                for sgn in [1.0_f64, -1.0_f64] {
+                    RigidTransform::around_pivot(
+                        th_b,
+                        pivot_b,
+                        base_align + Vec2::new(sgn * max_dx, fy * span_y),
+                    )
+                    .apply_into(poly_b, &mut rot_b);
+                    if !poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                        continue;
+                    }
+                    let mut last_good = max_dx;
+                    let mut first_bad: Option<f64> = None;
+                    let scan_steps = if heavy { 12usize } else { 18usize };
+                    for step in 1..=scan_steps {
+                        let t = (step as f64) / (scan_steps as f64);
+                        let d_try = max_dx - t * (max_dx - min_dx);
+                        RigidTransform::around_pivot(
+                            th_b,
+                            pivot_b,
+                            base_align + Vec2::new(sgn * d_try, fy * span_y),
+                        )
+                        .apply_into(poly_b, &mut rot_b);
+                        if poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                            last_good = d_try;
+                        } else {
+                            first_bad = Some(d_try);
+                            break;
+                        }
+                    }
+                    let mut hi = last_good;
+                    if let Some(mut lo) = first_bad {
+                        let b_steps = if heavy { 6 } else { 8 };
+                        for _ in 0..b_steps {
+                            let mid = 0.5 * (lo + hi);
+                            let off = base_align + Vec2::new(sgn * mid, fy * span_y);
+                            RigidTransform::around_pivot(th_b, pivot_b, off)
+                                .apply_into(poly_b, &mut rot_b);
+                            if poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                                hi = mid;
+                            } else {
+                                lo = mid;
+                            }
+                        }
+                    }
+                    let mut off = base_align + Vec2::new(sgn * hi, fy * span_y);
+                    if fy.abs() > 1e-4 {
+                        let ortho = Vec2::new(0.0, -fy.signum());
+                        let mut og = 0.0_f64;
+                        let mut ob = fy.abs() * span_y;
+                        for _ in 0..6 {
+                            let mid = 0.5 * (og + ob);
+                            RigidTransform::around_pivot(th_b, pivot_b, off + ortho * mid)
+                                .apply_into(poly_b, &mut rot_b);
+                            if poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                                og = mid;
+                            } else {
+                                ob = mid;
+                            }
+                        }
+                        if og > 1e-4 {
+                            off = off + ortho * og;
+                        }
+                    }
+                    RigidTransform::around_pivot(th_b, pivot_b, off)
+                        .apply_into(poly_b, &mut rot_b);
+                    if !poly_pair_clear(&rot_a, ca, &rot_b, safe_gap) {
+                        continue;
+                    }
+                    let box_b = Aabb::from_points(&rot_b);
+                    let comb = box_a.union(box_b);
+                    let cw = comb.width().max(1e-3);
+                    let ch = comb.height().max(1e-3);
+                    let fits_w = if continuous_rot {
+                        cw.min(ch) <= sheet_w - 1.0
+                    } else {
+                        ch <= sheet_w - 1.0
+                    };
+                    if !fits_w {
+                        continue;
+                    }
+                    let comb_fill = (area_a + area_b) / (cw * ch);
+                    let gain = comb_fill - solo_fill;
+                    let score = comb_fill + 0.35 * gain;
+                    if gain >= 0.042
+                        && comb_fill >= 0.72
+                        && best.as_ref().is_none_or(|(bs, _)| score > *bs)
+                    {
+                        best = Some((
+                            score,
+                            PeerPairTemplate {
+                                spec_a,
+                                spec_b,
+                                theta_a: th_a,
+                                theta_b: th_b,
+                                offset_b: off,
+                                comb_w: cw,
+                                comb_h: ch,
+                                combined_fill: comb_fill,
+                                fill_gain: gain,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, pp)| pp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1389,5 +1745,71 @@ mod tests {
         )
         .expect("must tuck small filler into docked trouser-leg corner notch");
         assert!(triad.saved_area > 350.0);
+    }
+
+    #[test]
+    fn peer_pair_docks_chiral_left_and_right_trouser_legs_without_flipping() {
+        // Asymmetric chiral Left Leg (`320 x 300`, `solo_fill ~ 0.617`) plus its mirror Right Leg
+        // supplied as a separate piece spec in JSON (matching chiral left/right panels in real sets).
+        let left_leg = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(320.0, 0.0),
+            Vec2::new(320.0, 114.0),
+            Vec2::new(122.0, 122.0),
+            Vec2::new(114.0, 300.0),
+            Vec2::new(0.0, 300.0),
+        ];
+        // Mirror around Y = 300 in CCW winding (representing the separate right-leg pattern piece in JSON)
+        let mut right_leg: Vec<Vec2> = left_leg
+            .iter()
+            .map(|v| Vec2::new(v.x, 300.0 - v.y))
+            .collect();
+        right_leg.reverse();
+
+        let area_l = polygon_area(&left_leg);
+        let area_r = polygon_area(&right_leg);
+        let piv_l = polygon_centroid(&left_leg);
+        let piv_r = polygon_centroid(&right_leg);
+        let angs_l = compute_candidate_angles(
+            &Shape::Polygon {
+                vertices: left_leg.clone(),
+            },
+            6000.0,
+            1500.0,
+            16,
+        );
+        let angs_r = compute_candidate_angles(
+            &Shape::Polygon {
+                vertices: right_leg.clone(),
+            },
+            6000.0,
+            1500.0,
+            16,
+        );
+
+        let pp = discover_peer_panel_pair(
+            0,
+            &left_leg,
+            area_l,
+            piv_l,
+            &angs_l,
+            1,
+            &right_leg,
+            area_r,
+            piv_r,
+            &angs_r,
+            1500.0,
+            true,
+            1.001,
+            Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .expect("must dock chiral left and right trouser legs via rigid rotation");
+
+        assert!(
+            pp.combined_fill > 0.80 && pp.fill_gain > 0.10,
+            "expected >80% combined fill and >10% gain on chiral pair, got fill={:.3} gain={:.3}",
+            pp.combined_fill,
+            pp.fill_gain
+        );
     }
 }

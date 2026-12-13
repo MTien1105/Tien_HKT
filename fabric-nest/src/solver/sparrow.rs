@@ -1068,6 +1068,37 @@ pub fn run_stage2_portfolio(
             best_instances = compact_valid_layout_left(prep, &best_instances, compact_cap);
         }
 
+        // Fast exact mixed-set Tail-Box & Cavity probe right after Left-Gravity compaction freed tail slack (from V9).
+        if best_n >= 1 && Instant::now() + Duration::from_millis(220) < deadline {
+            let tail_dl = (Instant::now() + Duration::from_millis(320)).min(deadline);
+            if let Some(appended) = crate::solver::constructive::try_append_sets_into_tail_and_cavities(
+                prep,
+                lattice_cells,
+                &best_instances,
+                tail_dl,
+            ) {
+                let n_app = appended.len() / prep.pieces_per_set.max(1);
+                if n_app > best_n {
+                    let sol = instances_to_solution(prep, &appended);
+                    let rep = verify_solution(&prep.problem, &sol);
+                    if rep.valid && rep.n > best_n {
+                        if trace {
+                            eprintln!(
+                                "[trace] stage2 tail-box instant append n={} -> {} (used_max_x={:.1})",
+                                best_n,
+                                rep.n,
+                                used_length(&appended)
+                            );
+                        }
+                        best_n = rep.n;
+                        best_sol = sol;
+                        best_instances = appended;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let n_target = best_n + 1;
         let total_pieces = n_target * prep.pieces_per_set;
         let prev_util =

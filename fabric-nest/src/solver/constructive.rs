@@ -431,6 +431,17 @@ pub(crate) fn solve_extended_constructive_seed(
     )
 }
 
+/// Dedicated Mixed-Set Tail-Box & Large-Cavity Appender (ported from V9):
+/// Delegates to continuous exact-contour Skyline BLF & macro-brick packer (`strip_pack::append_sets_skyline`).
+pub fn try_append_sets_into_tail_and_cavities(
+    prep: &PreparedProblem,
+    cells: &[Vec<crate::solver::lattice::LatticeCell>],
+    base_insts: &[PlacedInstance],
+    deadline: Instant,
+) -> Option<Vec<PlacedInstance>> {
+    crate::solver::strip_pack::append_sets_skyline(prep, cells, base_insts, deadline)
+}
+
 #[inline]
 fn instance_inside_sheet_len(
     cand: &PlacedInstance,

@@ -9,6 +9,7 @@ pub mod lattice;
 pub mod loss;
 pub mod pair;
 pub mod sparrow;
+pub mod strip_pack;
 pub mod tiling;
 
 use std::time::{Duration, Instant};
@@ -27,7 +28,8 @@ use crate::geom::{clean_collinear, polygon_centroid, Aabb, RigidTransform, Vec2}
 use crate::model::{Placement, Problem, RotationPolicy, Shape, Solution};
 use crate::solver::pair::{
     compute_candidate_angles, discover_hetero_mate, discover_pair_pocket_mate,
-    discover_pocket_mates, discover_self_pairs, PocketMateTemplate, SelfPairTemplate,
+    discover_peer_panel_pair, discover_pocket_mates, discover_self_pairs, PeerPairTemplate,
+    PocketMateTemplate, SelfPairTemplate,
 };
 use crate::verifier::verify_solution;
 
@@ -87,6 +89,7 @@ pub struct PreparedProblem {
     pub pieces_per_set: usize,
     pub n_max_strict: usize,
     pub has_coarse_polys: bool,
+    pub peer_pairs: Vec<PeerPairTemplate>,
 }
 
 impl PreparedProblem {
@@ -406,6 +409,59 @@ impl PreparedProblem {
             }
         }
 
+        // 3. Discover chiral left/right & complementary peer-panel pairs `(spec_a, spec_b)` in parallel.
+        let set_area = problem.set_area().max(1.0);
+        let peer_cands: Vec<usize> = guest_order
+            .iter()
+            .copied()
+            .filter(|&s| {
+                !pieces[s].clean_poly.is_empty()
+                    && problem.pieces[s].quantity > 0
+                    && pieces[s].area >= (set_area * 0.012).min(4500.0)
+            })
+            .take(14)
+            .collect();
+        let mut pair_jobs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..peer_cands.len() {
+            for j in (i + 1)..peer_cands.len() {
+                let sa = peer_cands[i];
+                let sb = peer_cands[j];
+                let ratio = pieces[sb].area / pieces[sa].area.max(1.0);
+                if (0.40..=2.50).contains(&ratio) {
+                    pair_jobs.push((sa, sb));
+                }
+            }
+        }
+        let peer_deadline = prep_deadline.max(Instant::now() + Duration::from_millis(65));
+        let mut peer_pairs: Vec<PeerPairTemplate> = pair_jobs
+            .par_iter()
+            .filter_map(|&(sa, sb)| {
+                discover_peer_panel_pair(
+                    sa,
+                    &pieces[sa].clean_poly,
+                    pieces[sa].area,
+                    pieces[sa].pivot,
+                    &pieces[sa].candidate_angles,
+                    sb,
+                    &pieces[sb].clean_poly,
+                    pieces[sb].area,
+                    pieces[sb].pivot,
+                    &pieces[sb].candidate_angles,
+                    sheet_w,
+                    continuous_rot,
+                    STAGE1_SAFE_GAP,
+                    peer_deadline,
+                )
+            })
+            .collect();
+        peer_pairs.sort_by(|a, b| {
+            let wa = (a.combined_fill + 0.45 * a.fill_gain)
+                * (pieces[a.spec_a].area + pieces[a.spec_b].area);
+            let wb = (b.combined_fill + 0.45 * b.fill_gain)
+                * (pieces[b.spec_a].area + pieces[b.spec_b].area);
+            wb.total_cmp(&wa)
+        });
+
         let has_coarse_polys = pieces.iter().any(|p| !p.coarse_triangles.is_empty());
         Self {
             problem,
@@ -413,6 +469,7 @@ impl PreparedProblem {
             pieces_per_set,
             n_max_strict,
             has_coarse_polys,
+            peer_pairs,
         }
     }
 }
@@ -843,6 +900,45 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         &mut best_insts,
     );
 
+    // --- STAGE 1E: Continuous Exact-Contour Skyline + Bidirectional Jostle Metaheuristic (from V9) ---
+    // Targeted at low-n high-type / low-util sets so it never slows down already-dense lattice solutions.
+    let cur_util_after_1c = ((best_n as f64) * problem.set_area()) / problem.sheet_area().max(1.0);
+    let now_s1e = Instant::now();
+    if best_n < prep.n_max_strict
+        && ((best_n <= 12 && problem.pieces.len() >= 10) || cur_util_after_1c < 0.78)
+        && now_s1e + Duration::from_millis(160) < deadline
+    {
+        let jostle_frac = if best_n <= 10 && problem.pieces.len() >= 10 {
+            0.18
+        } else {
+            0.10
+        };
+        let jostle_cap =
+            Duration::from_secs_f64((safe_secs * jostle_frac * thread_scale).clamp(0.30, 3.60));
+        if let Some(jostle_cand) = strip_pack::solve_jostle_metaheuristic(
+            &prep,
+            &lattice_cells,
+            best_n,
+            cfg.seed,
+            (now_s1e + jostle_cap).min(deadline),
+        ) {
+            if std::env::var_os("FABRIC_NEST_TRACE").is_some() {
+                eprintln!(
+                    "[trace] stage1e jostle n={} used_max_x={:.1}",
+                    jostle_cand.len() / prep.pieces_per_set.max(1),
+                    layout_used_max_x(&jostle_cand)
+                );
+            }
+            consider_stage1_cand(
+                jostle_cand,
+                &mut best_n,
+                &mut best_used_max_x,
+                &mut best_sol,
+                &mut best_insts,
+            );
+        }
+    }
+
     // --- STAGE 1A: Parallel Periodic Strip Tiling (run when 1C hasn't already locked high utilization) ---
     let cur_util = ((best_n as f64) * problem.set_area()) / problem.sheet_area().max(1.0);
     let now_s1a = Instant::now();
@@ -909,6 +1005,26 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                     best_insts = glob_insts;
                 }
             }
+        }
+    }
+
+    // --- STAGE 1D: Exact Mixed-Set Tail-Box & Large-Cavity Appender (from V9) ---
+    let now_tail = Instant::now();
+    if best_n > 0 && best_n < prep.n_max_strict && now_tail + Duration::from_millis(120) < deadline {
+        let tail_cap = Duration::from_secs_f64((safe_secs * 0.05).clamp(0.20, 1.40));
+        if let Some(appended) = constructive::try_append_sets_into_tail_and_cavities(
+            &prep,
+            &lattice_cells,
+            &best_insts,
+            (now_tail + tail_cap).min(deadline),
+        ) {
+            consider_stage1_cand(
+                appended,
+                &mut best_n,
+                &mut best_used_max_x,
+                &mut best_sol,
+                &mut best_insts,
+            );
         }
     }
 
