@@ -713,13 +713,17 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     let mut best_n = 0usize;
     let mut best_used_max_x = f64::INFINITY;
 
-    let mut consider_stage1_cand = |cand: Vec<PlacedInstance>| {
+    let consider_stage1_cand = |cand: Vec<PlacedInstance>,
+                                best_n: &mut usize,
+                                best_used_max_x: &mut f64,
+                                best_sol: &mut Solution,
+                                best_insts: &mut Vec<PlacedInstance>| {
         if cand.is_empty() {
             return;
         }
         let n_cand = cand.len() / prep.pieces_per_set;
         let cand_max_x = layout_used_max_x(&cand);
-        if n_cand > best_n || (n_cand == best_n && cand_max_x + 1e-3 < best_used_max_x) {
+        if n_cand > *best_n || (n_cand == *best_n && cand_max_x + 1e-3 < *best_used_max_x) {
             let sol = instances_to_solution(&prep, &cand);
             let rep = verify_solution(problem, &sol);
             if !rep.valid && std::env::var_os("FABRIC_NEST_TRACE").is_some() {
@@ -730,12 +734,12 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                 );
             }
             if rep.valid
-                && (rep.n > best_n || (rep.n == best_n && cand_max_x + 1e-3 < best_used_max_x))
+                && (rep.n > *best_n || (rep.n == *best_n && cand_max_x + 1e-3 < *best_used_max_x))
             {
-                best_n = rep.n;
-                best_used_max_x = cand_max_x;
-                best_sol = sol;
-                best_insts = cand;
+                *best_n = rep.n;
+                *best_used_max_x = cand_max_x;
+                *best_sol = sol;
+                *best_insts = cand;
             } else if !rep.valid {
                 // Repair instead of Reject: try short local Sparrow repair (350 ms) on near-valid Stage 1 layouts
                 if let Some((rep_insts, rep_sol)) = sparrow::repair_near_valid_layout(
@@ -746,8 +750,8 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                     deadline,
                 ) {
                     let rep_max_x = layout_used_max_x(&rep_insts);
-                    if n_cand > best_n
-                        || (n_cand == best_n && rep_max_x + 1e-3 < best_used_max_x)
+                    if n_cand > *best_n
+                        || (n_cand == *best_n && rep_max_x + 1e-3 < *best_used_max_x)
                     {
                         if std::env::var_os("FABRIC_NEST_TRACE").is_some() {
                             eprintln!(
@@ -755,10 +759,10 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                                 n_cand, rep_max_x
                             );
                         }
-                        best_n = n_cand;
-                        best_used_max_x = rep_max_x;
-                        best_sol = rep_sol;
-                        best_insts = rep_insts;
+                        *best_n = n_cand;
+                        *best_used_max_x = rep_max_x;
+                        *best_sol = rep_sol;
+                        *best_insts = rep_insts;
                     }
                 }
             }
@@ -786,7 +790,13 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
             layout_used_max_x(&lattice_cand)
         );
     }
-    consider_stage1_cand(lattice_cand);
+    consider_stage1_cand(
+        lattice_cand,
+        &mut best_n,
+        &mut best_used_max_x,
+        &mut best_sol,
+        &mut best_insts,
+    );
 
     // --- STAGE 1A: Parallel Periodic Strip Tiling (run when 1C hasn't already locked high utilization) ---
     let cur_util = ((best_n as f64) * problem.set_area()) / problem.sheet_area().max(1.0);
@@ -802,7 +812,13 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
             .map(|&stride| tiling::solve_periodic_tiling(&prep, stride, tiling_deadline))
             .collect();
         for cand in tiling_candidates {
-            consider_stage1_cand(cand);
+            consider_stage1_cand(
+                cand,
+                &mut best_n,
+                &mut best_used_max_x,
+                &mut best_sol,
+                &mut best_insts,
+            );
         }
     }
 
